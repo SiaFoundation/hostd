@@ -615,8 +615,12 @@ func main() {
 				encoder = jsonEncoder()
 			}
 
-			var fileWriter zapcore.WriteSyncer
+			fileWriter, closeFn, err := zap.Open(cfg.Log.File.Path)
+			checkFatalError("failed to open log file", err)
 			if cfg.Log.File.MaxSize > 0 {
+				// opening with zap first fails fast on a bad path and avoids
+				// lumberjack's 0600 default mode
+				closeFn()
 				lj := &lumberjack.Logger{
 					Filename:   cfg.Log.File.Path,
 					MaxSize:    cfg.Log.File.MaxSize,
@@ -624,14 +628,9 @@ func main() {
 					MaxAge:     cfg.Log.File.MaxAge,
 					Compress:   cfg.Log.File.Compress,
 				}
-				defer lj.Close()
-				fileWriter = zapcore.AddSync(lj)
-			} else {
-				w, closeFn, err := zap.Open(cfg.Log.File.Path)
-				checkFatalError("failed to open log file", err)
-				defer closeFn()
-				fileWriter = w
+				fileWriter, closeFn = zapcore.AddSync(lj), func() { lj.Close() }
 			}
+			defer closeFn()
 
 			// create the file logger
 			logCores = append(logCores, zapcore.NewCore(encoder, zapcore.Lock(fileWriter), cfg.Log.File.Level))
