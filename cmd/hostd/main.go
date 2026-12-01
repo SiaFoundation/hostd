@@ -21,6 +21,7 @@ import (
 	"go.sia.tech/hostd/v2/persist/sqlite"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"gopkg.in/natefinch/lumberjack.v2"
 	"lukechampine.com/flagg"
 )
 
@@ -72,6 +73,10 @@ var (
 				Level:   zap.NewAtomicLevelAt(zap.InfoLevel),
 				Format:  "json",
 				Path:    os.Getenv(logFileEnvVar),
+
+				MaxSize:    100,
+				MaxBackups: 10,
+				Compress:   true,
 			},
 			StdOut: config.StdOut{
 				Enabled:    true,
@@ -610,9 +615,23 @@ func main() {
 				encoder = jsonEncoder()
 			}
 
-			fileWriter, closeFn, err := zap.Open(cfg.Log.File.Path)
-			checkFatalError("failed to open log file", err)
-			defer closeFn()
+			var fileWriter zapcore.WriteSyncer
+			if cfg.Log.File.MaxSize > 0 {
+				lj := &lumberjack.Logger{
+					Filename:   cfg.Log.File.Path,
+					MaxSize:    cfg.Log.File.MaxSize,
+					MaxBackups: cfg.Log.File.MaxBackups,
+					MaxAge:     cfg.Log.File.MaxAge,
+					Compress:   cfg.Log.File.Compress,
+				}
+				defer lj.Close()
+				fileWriter = zapcore.AddSync(lj)
+			} else {
+				w, closeFn, err := zap.Open(cfg.Log.File.Path)
+				checkFatalError("failed to open log file", err)
+				defer closeFn()
+				fileWriter = w
+			}
 
 			// create the file logger
 			logCores = append(logCores, zapcore.NewCore(encoder, zapcore.Lock(fileWriter), cfg.Log.File.Level))

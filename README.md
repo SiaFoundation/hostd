@@ -105,6 +105,10 @@ log:
     level: info # log level for file logger
     path: /var/log/hostd/hostd.log # the path of the log file
     format: json # log format (human, json)
+    maxSize: 100 # rotate the log file after this many MB (0 disables rotation)
+    maxBackups: 10 # number of rotated log files to keep (0 keeps all)
+    maxAge: 0 # days to keep rotated log files (0 keeps forever)
+    compress: true # gzip rotated log files
 ```
 
 ### Configuration Reference
@@ -141,6 +145,10 @@ log:
 | `Log.File.Level` | Log level for file logging | `info` | `--log.level` also sets this | - | `log.file.level` |
 | `Log.File.Format` | Log format for file logging (`human` or `json`) | `json` | - | - | `log.file.format` |
 | `Log.File.Path` | Path of the log file | `<data directory>/hostd.log` when unset | - | `HOSTD_LOG_FILE_PATH` | `log.file.path` |
+| `Log.File.MaxSize` | Size in MB at which the log file is rotated (`0` disables rotation) | `100` | - | - | `log.file.maxSize` |
+| `Log.File.MaxBackups` | Number of rotated log files to keep (`0` keeps all) | `10` | - | - | `log.file.maxBackups` |
+| `Log.File.MaxAge` | Days to keep rotated log files (`0` keeps forever) | `0` | - | - | `log.file.maxAge` |
+| `Log.File.Compress` | Gzip rotated log files | `true` | - | - | `log.file.compress` |
 
 ### Additional Environment Variables
 
