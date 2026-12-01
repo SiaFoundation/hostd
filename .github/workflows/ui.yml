@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Update UI and open PR
-        uses: SiaFoundation/workflows/.github/actions/ui-update@95130e8c532eb275d3e359b4c4ae97083ae96c8f # master
+        uses: SiaFoundation/workflows/.github/actions/ui-update@de14f7194d2d7c49c0f95e1efa4e28aeac383d6d # master
         with:
           moduleName: 'hostd'
           goVersion: '1.21'
