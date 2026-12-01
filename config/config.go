@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -85,10 +86,10 @@ type (
 
 		// MaxSize is the size in MB at which the log file is rotated.
 		// 0 disables rotation.
-		MaxSize    int  `yaml:"maxSize,omitempty"`
-		MaxBackups int  `yaml:"maxBackups,omitempty"` // 0 keeps all
-		MaxAge     int  `yaml:"maxAge,omitempty"`     // days, 0 keeps forever
-		Compress   bool `yaml:"compress,omitempty"`
+		MaxSize    int  `yaml:"maxSize"`
+		MaxBackups int  `yaml:"maxBackups"` // 0 keeps all
+		MaxAge     int  `yaml:"maxAge"`     // days, 0 keeps forever
+		Compress   bool `yaml:"compress"`
 	}
 
 	// StdOut configures the standard output of the logger.
@@ -141,12 +142,17 @@ func upgrade(fp string, r io.ReadSeeker, cfg *Config) error {
 		updateConfigV235,
 		updateConfigV112,
 	}
+	var upgraded bool
 	for _, fn := range versions {
 		if _, err := r.Seek(0, io.SeekStart); err != nil {
 			return fmt.Errorf("failed to reset reader: %w", err)
 		} else if upgradeErr := fn(fp, r, cfg); upgradeErr == nil {
-			break // no error means the upgrade was successful
+			upgraded = true
+			break
 		}
+	}
+	if !upgraded {
+		return errors.New("no compatible config version found")
 	}
 
 	// write the updated config back to the file

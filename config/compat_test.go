@@ -297,3 +297,23 @@ func TestUpgradeV112(t *testing.T) {
 		t.Fatalf("config on disk does not match expected config:\nexpected: %+v\ngot: %+v", upgraded, cfg)
 	}
 }
+
+func TestUpgradeUnknownConfig(t *testing.T) {
+	fp := t.TempDir() + "/hostd.yml"
+	buf := []byte("name: foo\nunknownField: bar\n")
+	if err := os.WriteFile(fp, buf, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg Config
+	if err := LoadFile(fp, &cfg); err == nil {
+		t.Fatal("expected error")
+	}
+
+	// the file should be left untouched
+	if b, err := os.ReadFile(fp); err != nil {
+		t.Fatal(err)
+	} else if !bytes.Equal(b, buf) {
+		t.Fatalf("config file was modified: %q", b)
+	}
+}
