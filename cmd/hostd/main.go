@@ -176,6 +176,16 @@ func initStdoutLog(colored bool, level zap.AtomicLevel) *zap.Logger {
 	return zap.New(core, zap.AddCaller())
 }
 
+// checkDirWritable returns an error if files cannot be created in dir.
+func checkDirWritable(dir string) error {
+	f, err := os.CreateTemp(dir, ".hostd-write-check-*")
+	if err != nil {
+		return err
+	}
+	f.Close()
+	return os.Remove(f.Name())
+}
+
 const (
 	rootUsage = `Usage:
 hostd [flags] [command]
@@ -618,6 +628,8 @@ func main() {
 			fileWriter, closeFn, err := zap.Open(cfg.Log.File.Path)
 			checkFatalError("failed to open log file", err)
 			if cfg.Log.File.MaxSize > 0 {
+				// rotation renames and creates files next to the log
+				checkFatalError("log directory must be writable for log rotation (set log.file.maxSize to 0 to disable)", checkDirWritable(filepath.Dir(cfg.Log.File.Path)))
 				// opening with zap first fails fast on a bad path and avoids
 				// lumberjack's 0600 default mode
 				closeFn()
