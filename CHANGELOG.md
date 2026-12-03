@@ -1,3 +1,19 @@
+## 2.13.0-beta.0 (2026-12-03)
+
+### Features
+
+#### Added log file rotation
+
+The log file is now rotated once it reaches `log.file.maxSize` MB (default 100). Up to `log.file.maxBackups` (default 10) compressed backups are kept. Set `maxSize` to 0 to disable rotation.
+
+### Fixes
+
+- Open the readonly database connection with query_only=true to avoid misuse.
+
+#### Improved concurrent database performance
+
+Disabled SQLite memory statistics tracking, which serialized concurrent queries on a global mutex.
+
 ## 2.12.3-beta.0 (2026-11-25)
 
 ### Fixes
