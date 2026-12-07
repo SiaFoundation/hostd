@@ -67,7 +67,7 @@ func TestRecalcVolumeMetricsEmptyVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := db.RecalcVolumeMetrics(); err != nil {
+	if err := db.RecalcMetrics(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -198,8 +198,21 @@ func TestRecalcMetrics(t *testing.T) {
 	for _, c := range []contracts.V2Contract{active, successful, failed, renewed} {
 		confirmed = append(confirmed, types.V2FileContractElement{ID: c.ID, V2FileContract: c.V2FileContract})
 	}
+	// wallet outputs: one spent later, one maturing later and one still immature
+	newElement := func(value uint32, maturityHeight uint64) types.SiacoinElement {
+		return types.SiacoinElement{
+			ID:             frand.Entropy256(),
+			StateElement:   types.StateElement{LeafIndex: frand.Uint64n(1 << 32)},
+			SiacoinOutput:  types.SiacoinOutput{Value: types.Siacoins(value), Address: types.VoidAddress},
+			MaturityHeight: maturityHeight,
+		}
+	}
+	spent, maturing, immature := newElement(10, 0), newElement(20, 100), newElement(30, 300)
+
 	err = db.UpdateChainState(func(itx index.UpdateTx) error {
 		if err := itx.ApplyContracts(types.ChainIndex{Height: 60}, contracts.StateChanges{ConfirmedV2: confirmed}); err != nil {
+			return err
+		} else if err := itx.WalletApplyIndex(types.ChainIndex{Height: 60}, []types.SiacoinElement{spent, maturing, immature}, nil, nil, time.Now()); err != nil {
 			return err
 		}
 		_, _, err := itx.RejectContracts(types.ChainIndex{Height: 60}, 10)
@@ -210,11 +223,16 @@ func TestRecalcMetrics(t *testing.T) {
 	}
 
 	err = db.UpdateChainState(func(itx index.UpdateTx) error {
-		return itx.ApplyContracts(types.ChainIndex{Height: 100}, contracts.StateChanges{
+		if err := itx.ApplyContracts(types.ChainIndex{Height: 100}, contracts.StateChanges{
 			SuccessfulV2: []types.FileContractID{successful.ID},
 			FailedV2:     []types.FileContractID{failed.ID},
 			RenewedV2:    []types.FileContractID{renewed.ID},
-		})
+		}); err != nil {
+			return err
+		} else if err := itx.WalletApplyIndex(types.ChainIndex{Height: 100}, nil, []types.SiacoinElement{spent}, nil, time.Now()); err != nil {
+			return err
+		}
+		return itx.SetLastIndex(types.ChainIndex{Height: 100})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -227,10 +245,11 @@ func TestRecalcMetrics(t *testing.T) {
 		t.Fatalf("expected rejected contract, got %v", c.Status)
 	}
 
-	now := time.Now()
-	expected, err := db.Metrics(now)
+	expected, err := db.Metrics(time.Now())
 	if err != nil {
 		t.Fatal(err)
+	} else if !expected.Wallet.Balance.Equals(types.Siacoins(20)) || !expected.Wallet.ImmatureBalance.Equals(types.Siacoins(30)) {
+		t.Fatalf("unexpected wallet metrics %+v", expected.Wallet)
 	}
 
 	err = db.writeTransaction(func(tx *txn) error {
@@ -245,17 +264,18 @@ func TestRecalcMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := db.Metrics(now)
+	// read at the current time in case the recalculation crossed a stat interval
+	got, err := db.Metrics(time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	expected.Timestamp = got.Timestamp
 
 	// metrics that are not derived from the database's state cannot be
 	// recalculated. Any new metric must either be recalculated or be
 	// excluded here.
 	expected.Pricing = metrics.Pricing{}
 	expected.Data = metrics.DataMetrics{}
-	expected.Wallet = metrics.WalletMetrics{}
 	expected.Registry = metrics.Registry{}
 	expected.Storage.LostSectors = 0
 	expected.Storage.Reads, expected.Storage.Writes = 0, 0
