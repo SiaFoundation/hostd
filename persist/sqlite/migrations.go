@@ -13,6 +13,12 @@ import (
 	"go.uber.org/zap"
 )
 
+// migrateVersion57 recalculates the account metrics. The account balance
+// metric was not decremented when RHP4 accounts were spent from.
+func migrateVersion57(tx *txn, _ *zap.Logger) error {
+	return recalcAccountMetrics(tx)
+}
+
 // migrateVersion56 adds the last status update index to contracts_v2. Resolved
 // contracts are set to their resolution index, all other contracts to the last
 // scanned index.
@@ -1630,4 +1636,5 @@ var migrations = []func(tx *txn, log *zap.Logger) error{
 	migrateVersion54,
 	migrateVersion55,
 	migrateVersion56,
+	migrateVersion57,
 }
