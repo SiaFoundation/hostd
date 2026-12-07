@@ -143,6 +143,43 @@ GROUP BY sv.id`
 	return nil
 }
 
+func recalcWalletMetrics(tx *txn) error {
+	index, err := lastScannedIndex(tx)
+	if err != nil {
+		return fmt.Errorf("failed to get last scanned index: %w", err)
+	}
+
+	rows, err := tx.Query(`SELECT siacoin_value, maturity_height FROM wallet_siacoin_elements`)
+	if err != nil {
+		return fmt.Errorf("failed to query wallet elements: %w", err)
+	}
+	defer rows.Close()
+
+	var mature, immature types.Currency
+	for rows.Next() {
+		var value types.Currency
+		var maturityHeight uint64
+		if err := rows.Scan(decode(&value), &maturityHeight); err != nil {
+			return fmt.Errorf("failed to scan wallet element: %w", err)
+		}
+		if maturityHeight <= index.Height {
+			mature = mature.Add(value)
+		} else {
+			immature = immature.Add(value)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("failed to iterate wallet elements: %w", err)
+	}
+
+	if err := setCurrencyStat(tx, metricWalletBalance, mature, time.Now()); err != nil {
+		return fmt.Errorf("failed to set wallet balance metric: %w", err)
+	} else if err := setCurrencyStat(tx, metricWalletImmatureBalance, immature, time.Now()); err != nil {
+		return fmt.Errorf("failed to set wallet immature balance metric: %w", err)
+	}
+	return nil
+}
+
 func recalcAccountMetrics(tx *txn) error {
 	rows, err := tx.Query(`SELECT balance FROM accounts`)
 	if err != nil {
@@ -401,15 +438,10 @@ func (s *Store) RecalcMetrics() error {
 			return err
 		} else if err := recalcVolumeMetrics(tx, s.log); err != nil {
 			return err
+		} else if err := recalcWalletMetrics(tx); err != nil {
+			return err
 		}
 		return recalcAccountMetrics(tx)
-	})
-}
-
-// RecalcVolumeMetrics recalculates the volume metrics.
-func (s *Store) RecalcVolumeMetrics() error {
-	return s.writeTransaction(func(tx *txn) error {
-		return recalcVolumeMetrics(tx, s.log)
 	})
 }
 
