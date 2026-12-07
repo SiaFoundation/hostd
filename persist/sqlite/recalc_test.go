@@ -2,10 +2,17 @@ package sqlite
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
+	proto4 "go.sia.tech/core/rhp/v4"
+	"go.sia.tech/core/types"
+	rhp4 "go.sia.tech/coreutils/rhp/v4"
+	"go.sia.tech/hostd/v2/host/contracts"
+	"go.sia.tech/hostd/v2/host/metrics"
 	"go.sia.tech/hostd/v2/host/storage"
+	"go.sia.tech/hostd/v2/index"
 	"go.uber.org/zap/zaptest"
 	"lukechampine.com/frand"
 )
@@ -98,5 +105,164 @@ func TestRecalcVolumeMetricsEmptyVolume(t *testing.T) {
 		t.Fatalf("expected 4 physical sectors, got %v", m.Storage.PhysicalSectors)
 	} else if m.Storage.TotalSectors != 4 {
 		t.Fatalf("expected 4 total sectors, got %v", m.Storage.TotalSectors)
+	}
+}
+
+// TestRecalcMetrics ensures that recalculating the metrics after wiping
+// host_stats restores every metric that is derived from the database's state.
+func TestRecalcMetrics(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := addTestVolume(db, "test", 64); err != nil {
+		t.Fatal(err)
+	}
+
+	storeSectors := func(n int) []types.Hash256 {
+		t.Helper()
+		roots := make([]types.Hash256, n)
+		for i := range roots {
+			roots[i] = frand.Entropy256()
+			if err := db.AddTempSector(roots[i], 1000, func(storage.SectorLocation) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return roots
+	}
+
+	renterKey := types.NewPrivateKeyFromSeed(frand.Bytes(32))
+	hostKey := types.NewPrivateKeyFromSeed(frand.Bytes(32))
+	addContract := func(negotiationHeight uint64) contracts.V2Contract {
+		t.Helper()
+		c := contracts.V2Contract{
+			ID: frand.Entropy256(),
+			V2FileContract: types.V2FileContract{
+				RenterPublicKey:  renterKey.PublicKey(),
+				HostPublicKey:    hostKey.PublicKey(),
+				TotalCollateral:  types.Siacoins(100),
+				ProofHeight:      100,
+				ExpirationHeight: 200,
+			},
+			NegotiationHeight: negotiationHeight,
+		}
+		if err := db.AddV2Contract(c, rhp4.TransactionSet{}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	usage := proto4.Usage{
+		RPC:              types.Siacoins(1),
+		Storage:          types.Siacoins(2),
+		Ingress:          types.Siacoins(3),
+		Egress:           types.Siacoins(4),
+		RiskedCollateral: types.Siacoins(5),
+	}
+
+	active := addContract(50)
+	successful := addContract(50)
+	failed := addContract(50)
+	renewed := addContract(50)
+	rejected := addContract(0)
+	addContract(50) // pending
+
+	for _, c := range []*contracts.V2Contract{&active, &successful, &failed, &renewed} {
+		roots := storeSectors(2)
+		c.RevisionNumber++
+		c.Filesize = proto4.SectorSize * uint64(len(roots))
+		if err := db.ReviseV2Contract(c.ID, c.V2FileContract, nil, roots, usage); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// unexpired temp sectors
+	storeSectors(3)
+
+	// fund and spend from accounts
+	for range 3 {
+		account := proto4.Account(types.GeneratePrivateKey().PublicKey())
+		active.RevisionNumber++
+		if _, err := db.RHP4CreditAccounts([]proto4.AccountDeposit{
+			{Account: account, Amount: types.Siacoins(10)},
+		}, active.ID, active.V2FileContract, proto4.Usage{AccountFunding: types.Siacoins(10)}); err != nil {
+			t.Fatal(err)
+		} else if err := db.RHP4DebitAccount(account, proto4.Usage{Storage: types.Siacoins(2), Egress: types.Siacoins(1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var confirmed []types.V2FileContractElement
+	for _, c := range []contracts.V2Contract{active, successful, failed, renewed} {
+		confirmed = append(confirmed, types.V2FileContractElement{ID: c.ID, V2FileContract: c.V2FileContract})
+	}
+	err = db.UpdateChainState(func(itx index.UpdateTx) error {
+		if err := itx.ApplyContracts(types.ChainIndex{Height: 60}, contracts.StateChanges{ConfirmedV2: confirmed}); err != nil {
+			return err
+		}
+		_, _, err := itx.RejectContracts(types.ChainIndex{Height: 60}, 10)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = db.UpdateChainState(func(itx index.UpdateTx) error {
+		return itx.ApplyContracts(types.ChainIndex{Height: 100}, contracts.StateChanges{
+			SuccessfulV2: []types.FileContractID{successful.ID},
+			FailedV2:     []types.FileContractID{failed.ID},
+			RenewedV2:    []types.FileContractID{renewed.ID},
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// sanity check that every status is represented
+	if c, err := db.V2Contract(rejected.ID); err != nil {
+		t.Fatal(err)
+	} else if c.Status != contracts.V2ContractStatusRejected {
+		t.Fatalf("expected rejected contract, got %v", c.Status)
+	}
+
+	now := time.Now()
+	expected, err := db.Metrics(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = db.writeTransaction(func(tx *txn) error {
+		_, err := tx.Exec(`DELETE FROM host_stats`)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.RecalcMetrics(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := db.Metrics(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// metrics that are not derived from the database's state cannot be
+	// recalculated. Any new metric must either be recalculated or be
+	// excluded here.
+	expected.Pricing = metrics.Pricing{}
+	expected.Data = metrics.DataMetrics{}
+	expected.Wallet = metrics.WalletMetrics{}
+	expected.Registry = metrics.Registry{}
+	expected.Storage.LostSectors = 0
+	expected.Storage.Reads, expected.Storage.Writes = 0, 0
+	expected.Storage.ReadBytes, expected.Storage.WriteBytes = 0, 0
+	expected.Storage.SectorCacheHits, expected.Storage.SectorCacheMisses = 0, 0
+
+	if !reflect.DeepEqual(expected, got) {
+		t.Fatalf("metrics mismatch after recalculation:\nexpected %+v\ngot      %+v", expected, got)
 	}
 }

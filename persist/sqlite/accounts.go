@@ -92,6 +92,8 @@ func (s *Store) RHP4DebitAccount(account proto4.Account, usage proto4.Usage) err
 				return fmt.Errorf("failed to update account balance: %w", err)
 			} else if err := distributeRHP4AccountUsage(tx, accountDBID, accountUsage); err != nil {
 				return fmt.Errorf("failed to update contract funding: %w", err)
+			} else if err := incrementCurrencyStat(tx, metricAccountBalance, taken, true, time.Now()); err != nil {
+				return fmt.Errorf("failed to update balance metric: %w", err)
 			}
 			cost = cost.Sub(taken)
 		}
