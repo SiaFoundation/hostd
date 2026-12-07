@@ -128,10 +128,46 @@ GROUP BY sv.id`
 		}
 	}
 
+	var tempSectors uint64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM temp_storage_sector_roots`).Scan(&tempSectors); err != nil {
+		return fmt.Errorf("failed to count temp sectors: %w", err)
+	}
+
 	if err := setNumericStat(tx, metricTotalSectors, totalSectors, time.Now()); err != nil {
 		return fmt.Errorf("failed to set total sectors: %w", err)
 	} else if err := setNumericStat(tx, metricPhysicalSectors, physicalSectors, time.Now()); err != nil {
 		return fmt.Errorf("failed to set physical sectors: %w", err)
+	} else if err := setNumericStat(tx, metricTempSectors, tempSectors, time.Now()); err != nil {
+		return fmt.Errorf("failed to set temp sectors: %w", err)
+	}
+	return nil
+}
+
+func recalcAccountMetrics(tx *txn) error {
+	rows, err := tx.Query(`SELECT balance FROM accounts`)
+	if err != nil {
+		return fmt.Errorf("failed to query accounts: %w", err)
+	}
+	defer rows.Close()
+
+	var count uint64
+	var balance types.Currency
+	for rows.Next() {
+		var b types.Currency
+		if err := rows.Scan(decode(&b)); err != nil {
+			return fmt.Errorf("failed to scan account balance: %w", err)
+		}
+		count++
+		balance = balance.Add(b)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("failed to iterate accounts: %w", err)
+	}
+
+	if err := setNumericStat(tx, metricActiveAccounts, count, time.Now()); err != nil {
+		return fmt.Errorf("failed to set active accounts metric: %w", err)
+	} else if err := setCurrencyStat(tx, metricAccountBalance, balance, time.Now()); err != nil {
+		return fmt.Errorf("failed to set account balance metric: %w", err)
 	}
 	return nil
 }
@@ -227,6 +263,7 @@ func recalcContractCountMetrics(tx *txn) error {
 	active := statuses[contracts.ContractStatusActive] + statusesV2[contracts.V2ContractStatusActive]
 	successful := statuses[contracts.ContractStatusSuccessful] + statusesV2[contracts.V2ContractStatusSuccessful]
 	failed := statuses[contracts.ContractStatusFailed] + statusesV2[contracts.V2ContractStatusFailed]
+	rejected := statuses[contracts.ContractStatusRejected] + statusesV2[contracts.V2ContractStatusRejected]
 
 	if err := setNumericStat(tx, metricActiveContracts, active, time.Now()); err != nil {
 		return fmt.Errorf("failed to set active contracts metric: %w", err)
@@ -234,6 +271,8 @@ func recalcContractCountMetrics(tx *txn) error {
 		return fmt.Errorf("failed to set successful contracts metric: %w", err)
 	} else if err := setNumericStat(tx, metricFailedContracts, failed, time.Now()); err != nil {
 		return fmt.Errorf("failed to set failed contracts metric: %w", err)
+	} else if err := setNumericStat(tx, metricRejectedContracts, rejected, time.Now()); err != nil {
+		return fmt.Errorf("failed to set rejected contracts metric: %w", err)
 	} else if err := setNumericStat(tx, metricRenewedContracts, statusesV2[contracts.V2ContractStatusRenewed], time.Now()); err != nil {
 		return fmt.Errorf("failed to set renewed contracts metric: %w", err)
 	}
@@ -351,10 +390,19 @@ func (s *Store) RecalcContractAccountFunding() error {
 	})
 }
 
-// RecalcContractMetrics recalculates the contract metrics.
-func (s *Store) RecalcContractMetrics() error {
+// RecalcMetrics recalculates every metric derived from the database's state.
+func (s *Store) RecalcMetrics() error {
 	return s.writeTransaction(func(tx *txn) error {
-		return recalcContractRevenueCollateralMetrics(tx, s.log)
+		if err := recalcContractCountMetrics(tx); err != nil {
+			return err
+		} else if err := recalcContractSectorsMetrics(tx); err != nil {
+			return err
+		} else if err := recalcContractRevenueCollateralMetrics(tx, s.log); err != nil {
+			return err
+		} else if err := recalcVolumeMetrics(tx, s.log); err != nil {
+			return err
+		}
+		return recalcAccountMetrics(tx)
 	})
 }
 
