@@ -13,10 +13,14 @@ import (
 	"go.uber.org/zap"
 )
 
-// migrateVersion57 recalculates the account metrics. The account balance
-// metric was not decremented when RHP4 accounts were spent from.
+// migrateVersion57 repairs wallet balances and account metrics. RHP4
+// spending did not decrement the account balance metric, and accounts
+// created by pool attachments were not counted.
 func migrateVersion57(tx *txn, _ *zap.Logger) error {
-	return recalcAccountMetrics(tx)
+	if err := recalcWalletMetrics(tx); err != nil {
+		return err
+	}
+	return recalcAccountMetrics(tx, time.Now())
 }
 
 // migrateVersion56 adds the last status update index to contracts_v2. Resolved

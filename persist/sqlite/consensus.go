@@ -607,7 +607,20 @@ func updateBalanceMetric(tx *txn, matureInflow, matureOutflow, immatureInflow, i
 		return nil
 	}
 
-	// prepare the increment statement
+	// Wallet balances are running totals. A backdated block (including a
+	// reversion) must build on the latest snapshot, not update an older
+	// bucket whose balance would be shadowed by that snapshot.
+	timestamp = timestamp.Truncate(statInterval)
+	if now := time.Now().Truncate(statInterval); timestamp.After(now) {
+		timestamp = now
+	}
+	var latest sql.NullInt64
+	if err := tx.QueryRow(`SELECT MAX(date_created) FROM host_stats WHERE stat IN ($1, $2)`, metricWalletBalance, metricWalletImmatureBalance).Scan(&latest); err != nil {
+		return fmt.Errorf("failed to get latest wallet stat timestamp: %w", err)
+	} else if latest.Valid && latest.Int64 > timestamp.Unix() {
+		timestamp = time.Unix(latest.Int64, 0)
+	}
+
 	increment, done, err := incrementCurrencyStatStmt(tx)
 	if err != nil {
 		return fmt.Errorf("failed to prepare increment statement: %w", err)
@@ -1910,7 +1923,7 @@ func resetRejectedAccountFunding(tx *txn, contractDBID int64, log *zap.Logger) e
 		log.Debug("reverted account funding", zap.Int64("accountID", source.accountDBID), zap.Stringer("delta", delta), zap.Stringer("balance", newBalance))
 	}
 
-	if err := incrementCurrencyStat(tx, metricAccountBalance, balanceDelta, true, time.Now()); err != nil {
+	if err := decrementAccountBalanceMetric(tx, balanceDelta, time.Now(), log); err != nil {
 		return fmt.Errorf("failed to increment currency stat: %w", err)
 	}
 	return nil

@@ -592,9 +592,11 @@ func incrementNumericStat(tx *txn, stat string, delta int, timestamp time.Time) 
 	return nil
 }
 
+var errCurrencyStatUnderflow = errors.New("currency stat underflow")
+
 // incrementCurrencyStat tracks a currency stat. If negative is false, the current
 // value is incremented by delta. Otherwise, the value is decremented. If the
-// resulting value would be negative, the function panics.
+// resulting value would be negative, it returns errCurrencyStatUnderflow.
 func incrementCurrencyStat(tx *txn, stat string, delta types.Currency, negative bool, timestamp time.Time) error {
 	if delta.IsZero() {
 		return nil
@@ -605,11 +607,15 @@ func incrementCurrencyStat(tx *txn, stat string, delta types.Currency, negative 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("failed to query existing value: %w", err)
 	}
-	value := current
+	var value types.Currency
 	if negative {
-		value = value.Sub(delta)
+		var underflow bool
+		value, underflow = current.SubWithUnderflow(delta)
+		if underflow {
+			return fmt.Errorf("%w: %s %v-%v", errCurrencyStatUnderflow, stat, current, delta)
+		}
 	} else {
-		value = value.Add(delta)
+		value = current.Add(delta)
 	}
 	_, err = tx.Exec(`INSERT INTO host_stats (stat, stat_value, date_created) VALUES ($1, $2, $3) ON CONFLICT (stat, date_created) DO UPDATE SET stat_value=EXCLUDED.stat_value`, stat, encode(value), encode(timestamp))
 	if err != nil {

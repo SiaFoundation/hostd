@@ -14,6 +14,7 @@ import (
 	"go.sia.tech/core/types"
 	"go.sia.tech/hostd/v2/host/contracts"
 	"go.sia.tech/hostd/v2/host/storage"
+	"go.sia.tech/hostd/v2/index"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 	"lukechampine.com/frand"
@@ -896,4 +897,72 @@ resolution_block_id, resolution_height) VALUES ($1, 1, $2, $3, $4, $5, $5, $5, $
 	}
 	assertLastStatusUpdate(t, resolvedID, resolution)
 	assertLastStatusUpdate(t, activeID, scanned)
+}
+
+func TestMigrateV57(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	fp := filepath.Join(t.TempDir(), "hostd.sqlite3")
+	store := initDBVersion(t, fp, 56, log)
+
+	now := time.Now().Truncate(statInterval)
+	historical := now.Add(-2 * statInterval)
+	future := now.Add(time.Hour)
+	scanned := types.ChainIndex{Height: 100, ID: frand.Entropy256()}
+	outputs := []types.SiacoinElement{
+		{ID: frand.Entropy256(), SiacoinOutput: types.SiacoinOutput{Value: types.Siacoins(20)}, MaturityHeight: scanned.Height},
+		{ID: frand.Entropy256(), SiacoinOutput: types.SiacoinOutput{Value: types.Siacoins(30)}, MaturityHeight: scanned.Height + 1},
+	}
+	if err := store.UpdateChainState(func(tx index.UpdateTx) error {
+		if err := tx.WalletApplyIndex(types.ChainIndex{Height: scanned.Height - 1}, outputs, nil, nil, historical.Add(-statInterval)); err != nil {
+			return err
+		} else if err := tx.WalletApplyIndex(scanned, nil, nil, nil, historical); err != nil {
+			return err
+		}
+		return tx.SetLastIndex(scanned)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate stale wallet metrics, an inflated account balance metric,
+	// and an uncounted zero-balance account created by a pool attachment.
+	if err := store.writeTransaction(func(tx *txn) error {
+		if _, err := tx.Exec(`INSERT INTO accounts (account_id, balance, expiration_timestamp) VALUES ($1, $2, $3), ($4, $5, $3)`,
+			encode(types.GeneratePrivateKey().PublicKey()), encode(types.Siacoins(7)), encode(now),
+			encode(types.GeneratePrivateKey().PublicKey()), encode(types.ZeroCurrency)); err != nil {
+			return err
+		} else if err := setCurrencyStat(tx, metricWalletBalance, types.Siacoins(1), now.Add(-statInterval)); err != nil {
+			return err
+		} else if err := setCurrencyStat(tx, metricWalletImmatureBalance, types.Siacoins(1), future); err != nil {
+			return err
+		} else if err := setCurrencyStat(tx, metricAccountBalance, types.Siacoins(10), now); err != nil {
+			return err
+		}
+		return setNumericStat(tx, metricActiveAccounts, 1, now)
+	}); err != nil {
+		t.Fatal(err)
+	} else if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := OpenDatabase(fp, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, ts := range []time.Time{time.Now(), future} {
+		m, err := store.Metrics(ts)
+		if err != nil {
+			t.Fatal(err)
+		} else if m.Wallet.Balance != types.Siacoins(20) || m.Wallet.ImmatureBalance != types.Siacoins(30) {
+			t.Fatalf("unexpected wallet metrics after migration: %+v", m.Wallet)
+		} else if m.Accounts.Active != 2 || m.Accounts.Balance != types.Siacoins(7) {
+			t.Fatalf("unexpected account metrics after migration: %+v", m.Accounts)
+		}
+	}
+	if m, err := store.Metrics(historical); err != nil {
+		t.Fatal(err)
+	} else if m.Wallet.Balance != types.Siacoins(20) || m.Wallet.ImmatureBalance != types.Siacoins(30) {
+		t.Fatalf("migration changed historical wallet metrics: %+v", m.Wallet)
+	}
 }

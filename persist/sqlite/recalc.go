@@ -1,12 +1,15 @@
 package sqlite
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
 	proto4 "go.sia.tech/core/rhp/v4"
 	"go.sia.tech/core/types"
 	"go.sia.tech/hostd/v2/host/contracts"
+	"go.sia.tech/hostd/v2/host/settings"
 	"go.uber.org/zap"
 )
 
@@ -172,15 +175,22 @@ func recalcWalletMetrics(tx *txn) error {
 		return fmt.Errorf("failed to iterate wallet elements: %w", err)
 	}
 
-	if err := setCurrencyStat(tx, metricWalletBalance, mature, time.Now()); err != nil {
-		return fmt.Errorf("failed to set wallet balance metric: %w", err)
-	} else if err := setCurrencyStat(tx, metricWalletImmatureBalance, immature, time.Now()); err != nil {
-		return fmt.Errorf("failed to set wallet immature balance metric: %w", err)
+	// Discard future buckets written using block timestamps. They would
+	// otherwise shadow the repaired balance. Keep all earlier history.
+	timestamp := encode(time.Now().Truncate(statInterval))
+	if _, err := tx.Exec(`DELETE FROM host_stats WHERE stat IN ($1, $2) AND date_created > $3`, metricWalletBalance, metricWalletImmatureBalance, timestamp); err != nil {
+		return fmt.Errorf("failed to clear future wallet metrics: %w", err)
+	}
+	// Write both values even if unchanged so subsequent updates have a
+	// snapshot to build on instead of rewriting earlier buckets.
+	if _, err := tx.Exec(`INSERT INTO host_stats (stat, stat_value, date_created) VALUES ($1, $2, $3), ($4, $5, $3)
+ON CONFLICT (stat, date_created) DO UPDATE SET stat_value=EXCLUDED.stat_value`, metricWalletBalance, encode(mature), timestamp, metricWalletImmatureBalance, encode(immature)); err != nil {
+		return fmt.Errorf("failed to set wallet metrics: %w", err)
 	}
 	return nil
 }
 
-func recalcAccountMetrics(tx *txn) error {
+func recalcAccountMetrics(tx *txn, timestamp time.Time) error {
 	rows, err := tx.Query(`SELECT balance FROM accounts`)
 	if err != nil {
 		return fmt.Errorf("failed to query accounts: %w", err)
@@ -201,12 +211,25 @@ func recalcAccountMetrics(tx *txn) error {
 		return fmt.Errorf("failed to iterate accounts: %w", err)
 	}
 
-	if err := setNumericStat(tx, metricActiveAccounts, count, time.Now()); err != nil {
+	if err := setNumericStat(tx, metricActiveAccounts, count, timestamp); err != nil {
 		return fmt.Errorf("failed to set active accounts metric: %w", err)
-	} else if err := setCurrencyStat(tx, metricAccountBalance, balance, time.Now()); err != nil {
+	} else if err := setCurrencyStat(tx, metricAccountBalance, balance, timestamp); err != nil {
 		return fmt.Errorf("failed to set account balance metric: %w", err)
 	}
 	return nil
+}
+
+func recalcPricingMetrics(tx *txn, timestamp time.Time) error {
+	var config settings.Settings
+	err := tx.QueryRow(`SELECT contract_price, base_rpc_price, sector_access_price, storage_price, egress_price, ingress_price, collateral_multiplier
+FROM host_settings`).Scan(decode(&config.ContractPrice), decode(&config.BaseRPCPrice), decode(&config.SectorAccessPrice),
+		decode(&config.StoragePrice), decode(&config.EgressPrice), decode(&config.IngressPrice), &config.CollateralMultiplier)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // settings have not been initialized
+	} else if err != nil {
+		return fmt.Errorf("failed to query pricing settings: %w", err)
+	}
+	return setPricingMetrics(tx, config, timestamp)
 }
 
 func recalcSectorReferences(tx *txn) error {
@@ -427,7 +450,7 @@ func (s *Store) RecalcContractAccountFunding() error {
 	})
 }
 
-// RecalcMetrics recalculates every metric derived from the database's state.
+// RecalcMetrics rebuilds database-backed metrics, excluding legacy registry gauges.
 func (s *Store) RecalcMetrics() error {
 	return s.writeTransaction(func(tx *txn) error {
 		if err := recalcContractCountMetrics(tx); err != nil {
@@ -441,7 +464,11 @@ func (s *Store) RecalcMetrics() error {
 		} else if err := recalcWalletMetrics(tx); err != nil {
 			return err
 		}
-		return recalcAccountMetrics(tx)
+		timestamp := time.Now()
+		if err := recalcAccountMetrics(tx, timestamp); err != nil {
+			return err
+		}
+		return recalcPricingMetrics(tx, timestamp)
 	})
 }
 

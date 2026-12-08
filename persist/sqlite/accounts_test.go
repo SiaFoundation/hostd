@@ -185,6 +185,45 @@ func TestRHP4Accounts(t *testing.T) {
 	checkMetricConsistency(t, proto4.Usage{}, expectedUsage)
 }
 
+func TestRHP4DebitRepairsUnderreportedBalanceMetric(t *testing.T) {
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	contract := addV2Contract(t, db, types.GeneratePrivateKey(), types.GeneratePrivateKey())
+	account := proto4.Account(types.GeneratePrivateKey().PublicKey())
+	contract.RevisionNumber++
+	if _, err := db.RHP4CreditAccounts([]proto4.AccountDeposit{
+		{Account: account, Amount: types.Siacoins(10)},
+	}, contract.ID, contract.V2FileContract, proto4.Usage{AccountFunding: types.Siacoins(10)}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.writeTransaction(func(tx *txn) error {
+		_, err := tx.Exec(`DELETE FROM host_stats WHERE stat=$1`, metricAccountBalance)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.RHP4DebitAccount(account, proto4.Usage{RPC: types.Siacoins(3)}); err != nil {
+		t.Fatal(err)
+	}
+	balance, err := db.RHP4AccountBalance(account)
+	if err != nil {
+		t.Fatal(err)
+	} else if balance != types.Siacoins(7) {
+		t.Fatalf("expected account balance 7 SC, got %v", balance)
+	}
+	if m, err := db.Metrics(time.Now()); err != nil {
+		t.Fatal(err)
+	} else if m.Accounts.Balance != balance {
+		t.Fatalf("expected account balance metric %v, got %v", balance, m.Accounts.Balance)
+	}
+}
+
 func TestRHP4AccountsDistribution(t *testing.T) {
 	log := zaptest.NewLogger(t)
 	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), log)

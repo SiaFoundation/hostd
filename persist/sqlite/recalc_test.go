@@ -11,6 +11,7 @@ import (
 	rhp4 "go.sia.tech/coreutils/rhp/v4"
 	"go.sia.tech/hostd/v2/host/contracts"
 	"go.sia.tech/hostd/v2/host/metrics"
+	"go.sia.tech/hostd/v2/host/settings"
 	"go.sia.tech/hostd/v2/host/storage"
 	"go.sia.tech/hostd/v2/index"
 	"go.uber.org/zap/zaptest"
@@ -109,7 +110,7 @@ func TestRecalcVolumeMetricsEmptyVolume(t *testing.T) {
 }
 
 // TestRecalcMetrics ensures that recalculating the metrics after wiping
-// host_stats restores every metric that is derived from the database's state.
+// host_stats restores the supported database-backed metrics.
 func TestRecalcMetrics(t *testing.T) {
 	log := zaptest.NewLogger(t)
 	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), log)
@@ -119,6 +120,19 @@ func TestRecalcMetrics(t *testing.T) {
 	defer db.Close()
 
 	if _, err := addTestVolume(db, "test", 64); err != nil {
+		t.Fatal(err)
+	}
+
+	prices := settings.Settings{
+		ContractPrice:        types.Siacoins(1),
+		BaseRPCPrice:         types.Siacoins(2),
+		SectorAccessPrice:    types.Siacoins(3),
+		StoragePrice:         types.Siacoins(4),
+		EgressPrice:          types.Siacoins(5),
+		IngressPrice:         types.Siacoins(6),
+		CollateralMultiplier: 1.5,
+	}
+	if err := db.UpdateSettings(prices); err != nil {
 		t.Fatal(err)
 	}
 
@@ -182,14 +196,35 @@ func TestRecalcMetrics(t *testing.T) {
 	storeSectors(3)
 
 	// fund and spend from accounts
+	var account proto4.Account
 	for range 3 {
-		account := proto4.Account(types.GeneratePrivateKey().PublicKey())
+		account = proto4.Account(types.GeneratePrivateKey().PublicKey())
 		active.RevisionNumber++
 		if _, err := db.RHP4CreditAccounts([]proto4.AccountDeposit{
 			{Account: account, Amount: types.Siacoins(10)},
 		}, active.ID, active.V2FileContract, proto4.Usage{AccountFunding: types.Siacoins(10)}); err != nil {
 			t.Fatal(err)
 		} else if err := db.RHP4DebitAccount(account, proto4.Usage{Storage: types.Siacoins(2), Egress: types.Siacoins(1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A pool attachment creates an account only if it doesn't already exist.
+	pool := proto4.Account(types.GeneratePrivateKey().PublicKey())
+	poolAccount := proto4.Account(types.GeneratePrivateKey().PublicKey())
+	active.RevisionNumber++
+	if _, err := db.RHP4CreditPools([]proto4.AccountDeposit{
+		{Account: pool, Amount: types.Siacoins(10)},
+	}, active.ID, active.V2FileContract, proto4.Usage{AccountFunding: types.Siacoins(10)}); err != nil {
+		t.Fatal(err)
+	}
+	attachments := []proto4.PoolAttachment{
+		{Account: poolAccount, Pool: pool, ValidUntil: time.Now().Add(time.Minute)},
+		{Account: poolAccount, Pool: pool, ValidUntil: time.Now().Add(time.Minute)},
+		{Account: account, Pool: pool, ValidUntil: time.Now().Add(time.Minute)},
+	}
+	for range 2 {
+		if err := db.RHP4AttachPools(attachments); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -208,11 +243,12 @@ func TestRecalcMetrics(t *testing.T) {
 		}
 	}
 	spent, maturing, immature := newElement(10, 0), newElement(20, 100), newElement(30, 300)
+	blockTime := time.Now().Truncate(statInterval).Add(-3 * statInterval)
 
 	err = db.UpdateChainState(func(itx index.UpdateTx) error {
 		if err := itx.ApplyContracts(types.ChainIndex{Height: 60}, contracts.StateChanges{ConfirmedV2: confirmed}); err != nil {
 			return err
-		} else if err := itx.WalletApplyIndex(types.ChainIndex{Height: 60}, []types.SiacoinElement{spent, maturing, immature}, nil, nil, time.Now()); err != nil {
+		} else if err := itx.WalletApplyIndex(types.ChainIndex{Height: 60}, []types.SiacoinElement{spent, maturing, immature}, nil, nil, blockTime); err != nil {
 			return err
 		}
 		_, _, err := itx.RejectContracts(types.ChainIndex{Height: 60}, 10)
@@ -229,7 +265,7 @@ func TestRecalcMetrics(t *testing.T) {
 			RenewedV2:    []types.FileContractID{renewed.ID},
 		}); err != nil {
 			return err
-		} else if err := itx.WalletApplyIndex(types.ChainIndex{Height: 100}, nil, []types.SiacoinElement{spent}, nil, time.Now()); err != nil {
+		} else if err := itx.WalletApplyIndex(types.ChainIndex{Height: 100}, nil, []types.SiacoinElement{spent}, nil, blockTime.Add(statInterval)); err != nil {
 			return err
 		}
 		return itx.SetLastIndex(types.ChainIndex{Height: 100})
@@ -250,6 +286,14 @@ func TestRecalcMetrics(t *testing.T) {
 		t.Fatal(err)
 	} else if !expected.Wallet.Balance.Equals(types.Siacoins(20)) || !expected.Wallet.ImmatureBalance.Equals(types.Siacoins(30)) {
 		t.Fatalf("unexpected wallet metrics %+v", expected.Wallet)
+	} else if expected.Accounts.Active != 4 || expected.Accounts.Balance != types.Siacoins(21) {
+		t.Fatalf("expected 4 accounts with 21 SC, got %+v", expected.Accounts)
+	} else if expected.Pricing != (metrics.Pricing{
+		ContractPrice: prices.ContractPrice, BaseRPCPrice: prices.BaseRPCPrice, SectorAccessPrice: prices.SectorAccessPrice,
+		StoragePrice: prices.StoragePrice, EgressPrice: prices.EgressPrice, IngressPrice: prices.IngressPrice,
+		CollateralMultiplier: prices.CollateralMultiplier,
+	}) {
+		t.Fatalf("unexpected pricing metrics %+v", expected.Pricing)
 	}
 
 	err = db.writeTransaction(func(tx *txn) error {
@@ -271,10 +315,7 @@ func TestRecalcMetrics(t *testing.T) {
 	}
 	expected.Timestamp = got.Timestamp
 
-	// metrics that are not derived from the database's state cannot be
-	// recalculated. Any new metric must either be recalculated or be
-	// excluded here.
-	expected.Pricing = metrics.Pricing{}
+	// Historical counters and legacy registry metrics aren't rebuilt.
 	expected.Data = metrics.DataMetrics{}
 	expected.Registry = metrics.Registry{}
 	expected.Storage.LostSectors = 0
@@ -284,5 +325,37 @@ func TestRecalcMetrics(t *testing.T) {
 
 	if !reflect.DeepEqual(expected, got) {
 		t.Fatalf("metrics mismatch after recalculation:\nexpected %+v\ngot      %+v", expected, got)
+	}
+
+	// Simulate catching up after downtime: this block predates the repair
+	// snapshot, but spends the 20 SC output and matures the remaining 30 SC.
+	catchupIndex := types.ChainIndex{Height: 300}
+	catchupTime := blockTime.Add(2 * statInterval)
+	if err := db.UpdateChainState(func(tx index.UpdateTx) error {
+		if err := tx.WalletApplyIndex(catchupIndex, nil, []types.SiacoinElement{maturing}, nil, catchupTime); err != nil {
+			return err
+		}
+		return tx.SetLastIndex(catchupIndex)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := db.Metrics(time.Now()); err != nil {
+		t.Fatal(err)
+	} else if m.Wallet.Balance != types.Siacoins(30) || !m.Wallet.ImmatureBalance.IsZero() {
+		t.Fatalf("unexpected wallet metrics after catch-up: %+v", m.Wallet)
+	}
+
+	if err := db.UpdateChainState(func(tx index.UpdateTx) error {
+		if err := tx.WalletRevertIndex(catchupIndex, nil, []types.SiacoinElement{maturing}, catchupTime); err != nil {
+			return err
+		}
+		return tx.SetLastIndex(types.ChainIndex{Height: 299})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := db.Metrics(time.Now()); err != nil {
+		t.Fatal(err)
+	} else if m.Wallet != expected.Wallet {
+		t.Fatalf("expected wallet metrics %+v after revert, got %+v", expected.Wallet, m.Wallet)
 	}
 }
