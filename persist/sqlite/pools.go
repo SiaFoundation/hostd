@@ -123,6 +123,12 @@ func (s *Store) RHP4AttachPools(attachments []proto4.PoolAttachment) error {
 			}
 		}
 
+		getAccountStmt, err := tx.Prepare(`SELECT id FROM accounts WHERE account_id=$1`)
+		if err != nil {
+			return fmt.Errorf("failed to prepare get account statement: %w", err)
+		}
+		defer getAccountStmt.Close()
+
 		upsertAccountStmt, err := tx.Prepare(`INSERT INTO accounts (account_id, balance, expiration_timestamp) VALUES ($1, $2, $3) ON CONFLICT (account_id) DO UPDATE SET account_id=EXCLUDED.account_id RETURNING id`)
 		if err != nil {
 			return fmt.Errorf("failed to prepare upsert account statement: %w", err)
@@ -136,13 +142,23 @@ func (s *Store) RHP4AttachPools(attachments []proto4.PoolAttachment) error {
 		defer insertAttachmentStmt.Close()
 
 		now := time.Now()
+		var createdAccounts int
 		for i, a := range attachments {
 			var accountDBID int64
+			if err := getAccountStmt.QueryRow(encode(a.Account)).Scan(&accountDBID); errors.Is(err, sql.ErrNoRows) {
+				createdAccounts++
+			} else if err != nil {
+				return fmt.Errorf("failed to get account: %w", err)
+			}
+
 			if err := upsertAccountStmt.QueryRow(encode(a.Account), encode(types.ZeroCurrency), encode(now.Add(accountExpirationTime))).Scan(&accountDBID); err != nil {
 				return fmt.Errorf("failed to upsert account: %w", err)
 			} else if _, err := insertAttachmentStmt.Exec(accountDBID, poolIDs[i]); err != nil {
 				return fmt.Errorf("failed to insert attachment: %w", err)
 			}
+		}
+		if err := incrementNumericStat(tx, metricActiveAccounts, createdAccounts, now); err != nil {
+			return fmt.Errorf("failed to increment active accounts metric: %w", err)
 		}
 		return nil
 	})

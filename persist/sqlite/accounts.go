@@ -92,7 +92,7 @@ func (s *Store) RHP4DebitAccount(account proto4.Account, usage proto4.Usage) err
 				return fmt.Errorf("failed to update account balance: %w", err)
 			} else if err := distributeRHP4AccountUsage(tx, accountDBID, accountUsage); err != nil {
 				return fmt.Errorf("failed to update contract funding: %w", err)
-			} else if err := incrementCurrencyStat(tx, metricAccountBalance, taken, true, time.Now()); err != nil {
+			} else if err := decrementAccountBalanceMetric(tx, taken, time.Now(), s.log); err != nil {
 				return fmt.Errorf("failed to update balance metric: %w", err)
 			}
 			cost = cost.Sub(taken)
@@ -128,6 +128,17 @@ func (s *Store) RHP4DebitAccount(account proto4.Account, usage proto4.Usage) err
 		}
 		return nil
 	})
+}
+
+// decrementAccountBalanceMetric is called after updating the stored balances.
+// If the metric was already too low, rebuild it from the post-debit balances.
+func decrementAccountBalanceMetric(tx *txn, amount types.Currency, timestamp time.Time, log *zap.Logger) error {
+	err := incrementCurrencyStat(tx, metricAccountBalance, amount, true, timestamp)
+	if errors.Is(err, errCurrencyStatUnderflow) {
+		log.Warn("account balance metric underflow, recalculating account metrics", zap.Error(err))
+		return recalcAccountMetrics(tx, timestamp)
+	}
+	return err
 }
 
 // RHP4CreditAccounts credits the accounts with the given deposits and revises
@@ -319,7 +330,7 @@ func (s *Store) DebitAccount(accountID rhp3.Account, usage accounts.Usage) error
 		}
 
 		// update balance metric
-		if err := incrementCurrencyStat(tx, metricAccountBalance, amount, true, time.Now()); err != nil {
+		if err := decrementAccountBalanceMetric(tx, amount, time.Now(), s.log); err != nil {
 			return fmt.Errorf("failed to increment balance metric: %w", err)
 		}
 

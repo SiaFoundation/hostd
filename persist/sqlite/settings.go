@@ -137,27 +137,36 @@ ON CONFLICT (id) DO UPDATE SET (settings_revision,
 			return fmt.Errorf("failed to update settings: %w", err)
 		}
 
-		// update the currency stats
 		timestamp := time.Now()
-		if err := setCurrencyStat(tx, metricContractPrice, settings.ContractPrice, timestamp); err != nil {
-			return fmt.Errorf("failed to update contract price stat: %w", err)
-		} else if err := setCurrencyStat(tx, metricBaseRPCPrice, settings.BaseRPCPrice, timestamp); err != nil {
-			return fmt.Errorf("failed to update base RPC price stat: %w", err)
-		} else if err := setCurrencyStat(tx, metricSectorAccessPrice, settings.SectorAccessPrice, timestamp); err != nil {
-			return fmt.Errorf("failed to update sector access price stat: %w", err)
-		} else if err := setCurrencyStat(tx, metricStoragePrice, settings.StoragePrice, timestamp); err != nil {
-			return fmt.Errorf("failed to update storage price stat: %w", err)
-		} else if err := setCurrencyStat(tx, metricEgressPrice, settings.EgressPrice, timestamp); err != nil {
-			return fmt.Errorf("failed to update egress price stat: %w", err)
-		} else if err := setCurrencyStat(tx, metricIngressPrice, settings.IngressPrice, timestamp); err != nil {
-			return fmt.Errorf("failed to update ingress price stat: %w", err)
+		if err := setPricingMetrics(tx, settings, timestamp); err != nil {
+			return err
 		} else if err := setNumericStat(tx, metricMaxRegistryEntries, settings.MaxRegistryEntries, timestamp); err != nil {
 			return fmt.Errorf("failed to update max registry entries stat: %w", err)
-		} else if err := setFloat64Stat(tx, metricCollateralMultiplier, settings.CollateralMultiplier, timestamp); err != nil {
-			return fmt.Errorf("failed to update collateral stat: %w", err)
 		}
 		return nil
 	})
+}
+
+func setPricingMetrics(tx *txn, settings settings.Settings, timestamp time.Time) error {
+	for _, price := range []struct {
+		stat  string
+		value types.Currency
+	}{
+		{metricContractPrice, settings.ContractPrice},
+		{metricBaseRPCPrice, settings.BaseRPCPrice},
+		{metricSectorAccessPrice, settings.SectorAccessPrice},
+		{metricStoragePrice, settings.StoragePrice},
+		{metricEgressPrice, settings.EgressPrice},
+		{metricIngressPrice, settings.IngressPrice},
+	} {
+		if err := setCurrencyStat(tx, price.stat, price.value, timestamp); err != nil {
+			return fmt.Errorf("failed to update %s stat: %w", price.stat, err)
+		}
+	}
+	if err := setFloat64Stat(tx, metricCollateralMultiplier, settings.CollateralMultiplier, timestamp); err != nil {
+		return fmt.Errorf("failed to update collateral multiplier stat: %w", err)
+	}
+	return nil
 }
 
 // HostKey returns the host's private key.
