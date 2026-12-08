@@ -774,7 +774,7 @@ func TestRPCRenew(t *testing.T) {
 		})
 		if err == nil {
 			t.Fatal(err)
-		} else if !strings.Contains(err.Error(), "renewal proof height must be greater than existing proof height") {
+		} else if !strings.Contains(err.Error(), "must be greater than existing expiration height") {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
