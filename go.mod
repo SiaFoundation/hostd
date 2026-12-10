@@ -1,4 +1,4 @@
-module go.sia.tech/hostd/v2 // v2.13.0
+module go.sia.tech/hostd/v2 // v2.13.1
 
 go 1.27.0
 

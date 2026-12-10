@@ -1,3 +1,18 @@
+## 2.13.1 (2026-12-10)
+
+### Fixes
+
+- Update core from v0.21.9 to v0.22.0.
+- Update coreutils from v0.25.4 to v0.25.5.
+
+#### Fixed the account balance metric not decreasing when RHP4 accounts are spent from.
+
+Accounts created by attaching to a funding pool now count toward the active accounts metric. A database migration corrects existing account balance and count metrics.
+
+#### `hostd recalculate` now also rebuilds contract counts, contract and temporary sector metrics, wallet balances, account metrics, and pricing gauges.
+
+Wallet balance metrics now stay current when syncing older blocks after recalculation. A database migration refreshes the wallet balance metrics for existing hosts.
+
 ## 2.13.0 (2026-12-04)
 
 ### Features
