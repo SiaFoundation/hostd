@@ -24,7 +24,7 @@ jobs:
     name: Tag Release
     needs:
       - test
-    runs-on: tenki-standard-medium-4c-8g
+    runs-on: luxor-ubuntu-medium-4c-8g
     permissions:
       contents: write
     env:
@@ -97,7 +97,7 @@ jobs:
     needs:
       - tag
       - build
-    runs-on: tenki-standard-medium-4c-8g
+    runs-on: luxor-ubuntu-medium-4c-8g
     permissions:
       contents: write
     steps:
