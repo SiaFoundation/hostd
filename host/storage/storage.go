@@ -1228,6 +1228,7 @@ func NewVolumeManager(vs VolumeStore, opts ...VolumeManagerOption) (*VolumeManag
 	}
 
 	if err := vm.loadVolumes(); err != nil {
+		vm.tg.Stop()
 		return nil, err
 	}
 	go vm.recorder.Run(vm.tg.Done())
