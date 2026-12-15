@@ -1,6 +1,7 @@
 package contracts
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -77,6 +78,8 @@ type (
 		locks *locker // contracts must be locked while they are being modified
 
 		roots *rootsCache
+
+		pruneSignal chan struct{}
 	}
 )
 
@@ -357,6 +360,8 @@ func NewManager(store ContractStore, storage StorageManager, chain ChainManager,
 		log:    zap.NewNop(),
 
 		locks: newLocker(),
+
+		pruneSignal: make(chan struct{}, 1),
 	}
 
 	for _, opt := range opts {
@@ -385,5 +390,45 @@ func NewManager(store ContractStore, storage StorageManager, chain ChainManager,
 		contractSectors:   roots,
 		lastExpiredHeight: expireHeight,
 	}
+
+	// expire any backlog on startup instead of waiting for the next block
+	cm.triggerSectorPruning()
+	ctx, cancel, err := cm.tg.AddContext(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		defer cancel()
+		cm.pruneSectorsLoop(ctx)
+	}()
 	return cm, nil
+}
+
+// triggerSectorPruning wakes the pruning loop without blocking.
+func (cm *Manager) triggerSectorPruning() {
+	select {
+	case cm.pruneSignal <- struct{}{}:
+	default:
+	}
+}
+
+// pruneSectorsLoop removes the sector roots of expired v2 contracts up to the
+// current tip, minus the reorg buffer.
+func (cm *Manager) pruneSectorsLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-cm.pruneSignal:
+			tip, err := cm.store.Tip()
+			if err != nil {
+				cm.log.Error("failed to get tip", zap.Error(err))
+			} else if tip.Height > ReorgBuffer {
+				height := tip.Height - ReorgBuffer
+				if err := cm.store.ExpireV2ContractSectors(ctx, height); err != nil && !errors.Is(err, context.Canceled) {
+					cm.log.Error("failed to expire v2 contract sectors", zap.Uint64("height", height), zap.Error(err))
+				}
+			}
+		}
+	}
 }

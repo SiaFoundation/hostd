@@ -84,7 +84,7 @@ BEGIN SELECT RAISE(ABORT, 'injected reference failure'); END`)
 					t.Fatal(err)
 				}
 				assertTempSectorState(t, db, 1, 2, 0)
-				if err := db.ExpireTempSectors(100); err != nil {
+				if err := db.ExpireTempSectors(context.Background(), 100); err != nil {
 					t.Fatal(err)
 				}
 				assertTempSectorState(t, db, 1, 1, 0)

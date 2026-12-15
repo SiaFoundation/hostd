@@ -94,6 +94,8 @@ type (
 		tg     *threadgroup.ThreadGroup
 		log    *zap.Logger
 
+		expireSignal chan struct{}
+
 		mu      sync.Mutex // protects the following fields
 		volumes map[int64]*volume
 	}
@@ -1128,13 +1130,34 @@ func (vm *VolumeManager) StoreSector(root types.Hash256, data *[proto4.SectorSiz
 
 // ProcessActions processes the actions for the given chain index.
 func (vm *VolumeManager) ProcessActions(index types.ChainIndex) error {
-	done, err := vm.tg.Add()
-	if err != nil {
-		return err
-	}
-	defer done()
+	vm.triggerTempSectorExpiry()
+	return nil
+}
 
-	return vm.vs.ExpireTempSectors(index.Height)
+// triggerTempSectorExpiry wakes the expiry loop without blocking.
+func (vm *VolumeManager) triggerTempSectorExpiry() {
+	select {
+	case vm.expireSignal <- struct{}{}:
+	default:
+	}
+}
+
+// expireTempSectorsLoop removes temp sectors that expired before the current
+// tip.
+func (vm *VolumeManager) expireTempSectorsLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-vm.expireSignal:
+			tip, err := vm.vs.Tip()
+			if err != nil {
+				vm.log.Error("failed to get tip", zap.Error(err))
+			} else if err := vm.vs.ExpireTempSectors(ctx, tip.Height); err != nil && !errors.Is(err, context.Canceled) {
+				vm.log.Error("failed to expire temp sectors", zap.Uint64("height", tip.Height), zap.Error(err))
+			}
+		}
+	}
 }
 
 // segmentRange returns the leaf range covered by offset and length and the
@@ -1156,12 +1179,24 @@ func NewVolumeManager(vs VolumeStore, opts ...VolumeManagerOption) (*VolumeManag
 		alerts: alerts.NewNop(),
 		tg:     threadgroup.New(),
 
-		volumes: make(map[int64]*volume),
+		expireSignal: make(chan struct{}, 1),
+		volumes:      make(map[int64]*volume),
 	}
 
 	for _, opt := range opts {
 		opt(vm)
 	}
+
+	// expire any backlog on startup instead of waiting for the next block
+	vm.triggerTempSectorExpiry()
+	ctx, cancel, err := vm.tg.AddContext(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		defer cancel()
+		vm.expireTempSectorsLoop(ctx)
+	}()
 
 	go func() {
 		ctx, cancel, err := vm.tg.AddContext(context.Background())

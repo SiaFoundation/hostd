@@ -157,10 +157,13 @@ func (s *Store) AddTemporarySectors(sectors []storage.TempSector) error {
 
 // ExpireTempSectors deletes the roots of sectors that are no longer
 // temporarily stored on the host.
-func (s *Store) ExpireTempSectors(height uint64) error {
+func (s *Store) ExpireTempSectors(ctx context.Context, height uint64) error {
 	log := s.log.Named("ExpireTempSectors").With(zap.Uint64("height", height))
 	// delete in batches to avoid holding a lock on the table for too long
 	for i := 0; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		expired, err := s.batchExpireTempSectors(height)
 		if err != nil {
 			return fmt.Errorf("failed to expire sectors: %w", err)

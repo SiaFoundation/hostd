@@ -269,7 +269,7 @@ func TestReviseContract(t *testing.T) {
 		newRoots := append(append([]types.Hash256(nil), roots...), appended...)
 		if err := db.ReviseContract(contract, roots, newRoots, contracts.Usage{}); err != nil {
 			t.Fatal("failed to revise contract:", err)
-		} else if err := db.ExpireTempSectors(100); err != nil {
+		} else if err := db.ExpireTempSectors(context.Background(), 100); err != nil {
 			t.Fatal("failed to expire temp sectors:", err)
 		}
 
@@ -622,7 +622,7 @@ func TestReviseV2ContractConsistency(t *testing.T) {
 		contract.V2FileContract.Filesize = proto4.SectorSize * uint64(len(newRoots))
 		if err := db.ReviseV2Contract(contract.ID, contract.V2FileContract, roots, newRoots, proto4.Usage{}); err != nil {
 			t.Fatal("failed to revise contract:", err)
-		} else if err := db.ExpireTempSectors(100); err != nil {
+		} else if err := db.ExpireTempSectors(context.Background(), 100); err != nil {
 			t.Fatal("failed to expire temp sectors:", err)
 		}
 
@@ -791,7 +791,7 @@ WHERE c.contract_id = $1`, encode(contractID)).Scan(&count)
 		}
 
 		resolveContract(t, contract.ID, 100)
-		if err := db.ExpireV2ContractSectors(101); err != nil {
+		if err := db.ExpireV2ContractSectors(context.Background(), 101); err != nil {
 			t.Fatal(err)
 		} else if n := countSectorRows(t, contract.ID); n != 0 {
 			t.Fatalf("expected 0 remaining sector roots, got %d", n)
@@ -861,7 +861,7 @@ WHERE c.contract_id = $1`, encode(contractID)).Scan(&count)
 
 		// resolve the original contract so its rows become eligible for expiry
 		resolveContract(t, c1.ID, 100)
-		if err := db.ExpireV2ContractSectors(101); err != nil {
+		if err := db.ExpireV2ContractSectors(context.Background(), 101); err != nil {
 			t.Fatal(err)
 		}
 
@@ -875,7 +875,7 @@ WHERE c.contract_id = $1`, encode(contractID)).Scan(&count)
 
 		// resolve c2 and expire its sectors
 		resolveContract(t, c2.ID, 200)
-		if err := db.ExpireV2ContractSectors(201); err != nil {
+		if err := db.ExpireV2ContractSectors(context.Background(), 201); err != nil {
 			t.Fatal(err)
 		} else if n := countAllSectorRows(t); n != 0 {
 			t.Fatalf("expected 0 remaining sector roots, got %d", n)
@@ -939,7 +939,7 @@ WHERE c.contract_id = $1`, encode(contractID)).Scan(&count)
 		// resolve c1 and expire — indices 3-7 are out of range for c2
 		// (sector_count=3), so they should be cleaned up immediately
 		resolveContract(t, c1.ID, 100)
-		if err := db.ExpireV2ContractSectors(101); err != nil {
+		if err := db.ExpireV2ContractSectors(context.Background(), 101); err != nil {
 			t.Fatal(err)
 		}
 
@@ -951,7 +951,7 @@ WHERE c.contract_id = $1`, encode(contractID)).Scan(&count)
 
 		// resolve c2 and clean up the rest
 		resolveContract(t, c2.ID, 200)
-		if err := db.ExpireV2ContractSectors(201); err != nil {
+		if err := db.ExpireV2ContractSectors(context.Background(), 201); err != nil {
 			t.Fatal(err)
 		} else if n := countAllSectorRows(t); n != 0 {
 			t.Fatalf("expected 0 remaining sector roots, got %d", n)
@@ -1140,7 +1140,7 @@ WHERE c.contract_id = $1`, encode(contractID)).Scan(&count)
 
 		// c1 resolves into c2 while c3 is still pending
 		resolveContract(t, c1.ID, 10)
-		if err := db.ExpireV2ContractSectors(100); err != nil {
+		if err := db.ExpireV2ContractSectors(context.Background(), 100); err != nil {
 			t.Fatal(err)
 		}
 		assertInheritedRoots(t)
@@ -1153,7 +1153,7 @@ WHERE c.contract_id = $1`, encode(contractID)).Scan(&count)
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.ExpireV2ContractSectors(100); err != nil {
+		if err := db.ExpireV2ContractSectors(context.Background(), 100); err != nil {
 			t.Fatal(err)
 		} else if n := countSectorRows(t, c3.ID); n != 0 {
 			t.Fatalf("expected the rejected contract to keep no rows, got %d", n)
@@ -1162,7 +1162,7 @@ WHERE c.contract_id = $1`, encode(contractID)).Scan(&count)
 
 		// nothing is left behind once the whole chain is dead
 		resolveContract(t, c2.ID, 200)
-		if err := db.ExpireV2ContractSectors(201); err != nil {
+		if err := db.ExpireV2ContractSectors(context.Background(), 201); err != nil {
 			t.Fatal(err)
 		} else if n := countSectorRows(t, c1.ID); n != 0 {
 			t.Fatalf("expected 0 sector roots, got %d", n)

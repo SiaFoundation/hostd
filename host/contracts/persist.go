@@ -1,6 +1,8 @@
 package contracts
 
 import (
+	"context"
+
 	proto4 "go.sia.tech/core/rhp/v4"
 	"go.sia.tech/core/types"
 	rhp4 "go.sia.tech/coreutils/rhp/v4"
@@ -55,7 +57,7 @@ type (
 		ReviseV2Contract(id types.FileContractID, revision types.V2FileContract, oldRoots, newRoots []types.Hash256, usage proto4.Usage) error
 		// ExpireV2ContractSectors removes sector roots for any v2 contracts that are
 		// rejected or past their proof window.
-		ExpireV2ContractSectors(height uint64) error
+		ExpireV2ContractSectors(ctx context.Context, height uint64) error
 		// ExpiredV2Contracts returns the IDs of v2 contracts that were
 		// rejected or resolved at a height in [minHeight, maxHeight).
 		ExpiredV2Contracts(minHeight, maxHeight uint64) ([]types.FileContractID, error)

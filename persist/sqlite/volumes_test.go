@@ -311,7 +311,7 @@ func TestHasSector(t *testing.T) {
 		t.Fatal("expected sector to exist")
 	}
 
-	if err := db.ExpireTempSectors(100); err != nil {
+	if err := db.ExpireTempSectors(context.Background(), 100); err != nil {
 		t.Fatal(err)
 	}
 
@@ -534,7 +534,7 @@ func TestMigrateSourceNotPruned(t *testing.T) {
 	root := frand.Entropy256()
 	if err := db.AddTempSector(root, 100, func(storage.SectorLocation) error { return nil }); err != nil {
 		t.Fatal(err)
-	} else if err := db.ExpireTempSectors(100); err != nil {
+	} else if err := db.ExpireTempSectors(context.Background(), 100); err != nil {
 		t.Fatal(err)
 	} else if err := db.SetReadOnly(source.ID, true); err != nil {
 		t.Fatal(err)
@@ -799,7 +799,7 @@ func TestRemoveVolume(t *testing.T) {
 	}
 
 	// expire all of the temporary sectors
-	if err := db.ExpireTempSectors(5); err != nil {
+	if err := db.ExpireTempSectors(context.Background(), 5); err != nil {
 		t.Fatal(err)
 	} else if err := db.PruneSectors(context.Background()); err != nil {
 		t.Fatal(err)
@@ -970,7 +970,7 @@ func TestPrune(t *testing.T) {
 		roots = append(roots, root)
 	}
 	// expire the upload references so only the references added below remain
-	if err := db.ExpireTempSectors(50); err != nil {
+	if err := db.ExpireTempSectors(context.Background(), 50); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1091,7 +1091,7 @@ func TestPrune(t *testing.T) {
 
 	// resolve c1 and expire its sectors
 	resolveContract(t, c1, 100)
-	if err := db.ExpireV2ContractSectors(101); err != nil {
+	if err := db.ExpireV2ContractSectors(context.Background(), 101); err != nil {
 		t.Fatal(err)
 	} else if err := db.PruneSectors(context.Background()); err != nil {
 		t.Fatal(err)
@@ -1100,7 +1100,7 @@ func TestPrune(t *testing.T) {
 	assertSectors(t, 25, available, deleted)
 
 	// expire the temp sectors
-	if err := db.ExpireTempSectors(101); err != nil {
+	if err := db.ExpireTempSectors(context.Background(), 101); err != nil {
 		t.Fatal(err)
 	} else if err := db.PruneSectors(context.Background()); err != nil {
 		t.Fatal(err)
@@ -1110,7 +1110,7 @@ func TestPrune(t *testing.T) {
 
 	// resolve c2 and expire its sectors
 	resolveContract(t, c2, 110)
-	if err := db.ExpireV2ContractSectors(111); err != nil {
+	if err := db.ExpireV2ContractSectors(context.Background(), 111); err != nil {
 		t.Fatal(err)
 	} else if err := db.PruneSectors(context.Background()); err != nil {
 		t.Fatal(err)
@@ -1138,7 +1138,7 @@ func TestSectorRefCount(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.ExpireTempSectors(50); err != nil {
+	if err := db.ExpireTempSectors(context.Background(), 50); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1191,7 +1191,7 @@ func TestSectorRefCount(t *testing.T) {
 	revise(t, []types.Hash256{roots[0], roots[2]}, roots[:1])
 	assertRefCounts(t, 2, 0, 0)
 
-	if err := db.ExpireTempSectors(101); err != nil {
+	if err := db.ExpireTempSectors(context.Background(), 101); err != nil {
 		t.Fatal(err)
 	}
 	assertRefCounts(t, 1, 0, 0)
@@ -1204,7 +1204,7 @@ func TestSectorRefCount(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
-	} else if err := db.ExpireV2ContractSectors(101); err != nil {
+	} else if err := db.ExpireV2ContractSectors(context.Background(), 101); err != nil {
 		t.Fatal(err)
 	}
 	// expiry only drops the reference, the sweep removes the sector
@@ -1623,7 +1623,7 @@ func BenchmarkPruneSectors(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			if err := db.ExpireTempSectors(0); err != nil {
+			if err := db.ExpireTempSectors(context.Background(), 0); err != nil {
 				b.Fatal(err)
 			}
 
@@ -1699,7 +1699,7 @@ func BenchmarkPruneSectorsFullScan(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
-		if err := db.ExpireTempSectors(50); err != nil {
+		if err := db.ExpireTempSectors(context.Background(), 50); err != nil {
 			b.Fatal(err)
 		}
 
