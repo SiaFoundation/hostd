@@ -85,9 +85,11 @@ type (
 		//
 		// Deprecated: use AddTempSector
 		AddTemporarySectors(sectors []TempSector) error
+		// Tip returns the last processed chain index.
+		Tip() (types.ChainIndex, error)
 		// ExpireTempSectors removes all temporary sectors that expired before
 		// the given height.
-		ExpireTempSectors(height uint64) error
+		ExpireTempSectors(ctx context.Context, height uint64) error
 		// IncrementSectorMetrics increments sector metrics
 		IncrementSectorMetrics(SectorMetrics) error
 		// SectorReferences returns the references to a sector

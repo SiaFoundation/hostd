@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -435,10 +436,13 @@ func (s *Store) ContractActions(index types.ChainIndex, revisionBroadcastHeight 
 
 // ExpireV2ContractSectors expires all sectors that are no longer covered by an
 // active contract.
-func (s *Store) ExpireV2ContractSectors(height uint64) error {
+func (s *Store) ExpireV2ContractSectors(ctx context.Context, height uint64) error {
 	log := s.log.Named("ExpireV2ContractSectors").With(zap.Uint64("height", height))
 	// delete in batches to avoid holding a lock on the database for too long
 	for i := 0; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		expired, err := s.batchExpireV2ContractSectors(height)
 		if err != nil {
 			return fmt.Errorf("failed to prune sectors: %w", err)

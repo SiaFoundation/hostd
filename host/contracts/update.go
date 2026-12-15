@@ -329,15 +329,14 @@ func (cm *Manager) ProcessActions(index types.ChainIndex) error {
 		}
 	}
 
+	cm.triggerSectorPruning()
+
 	if index.Height < ReorgBuffer {
 		return nil
 	}
-	expireHeight := index.Height - ReorgBuffer
+	expireHeight := index.Height - ReorgBuffer // 6 block buffer for reorg protection
 
-	// 6 block buffer for reorg protection
-	if err := cm.store.ExpireV2ContractSectors(expireHeight); err != nil {
-		return fmt.Errorf("failed to expire v2 contract sectors: %w", err)
-	} else if err := cm.roots.ExpireContracts(expireHeight); err != nil {
+	if err := cm.roots.ExpireContracts(expireHeight); err != nil {
 		return fmt.Errorf("failed to expire sector roots: %w", err)
 	}
 	return nil
