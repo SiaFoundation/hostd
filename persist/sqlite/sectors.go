@@ -27,9 +27,14 @@ RETURNING sector_id;`
 	})
 }
 
-func (s *Store) batchExpireTempSectors(height uint64) (expired int, err error) {
+func (s *Store) batchExpireTempSectors() (expired int, err error) {
 	err = s.writeTransaction(func(tx *txn) error {
-		sectorIDs, err := deleteTempSectors(tx, height)
+		index, err := lastScannedIndex(tx)
+		if err != nil {
+			return fmt.Errorf("failed to get last scanned index: %w", err)
+		}
+		// no reorg buffer: temp sectors have no on-chain state to revert
+		sectorIDs, err := deleteTempSectors(tx, index.Height)
 		if err != nil {
 			return fmt.Errorf("failed to delete sectors: %w", err)
 		}
@@ -155,16 +160,16 @@ func (s *Store) AddTemporarySectors(sectors []storage.TempSector) error {
 	})
 }
 
-// ExpireTempSectors deletes the roots of sectors that are no longer
-// temporarily stored on the host.
-func (s *Store) ExpireTempSectors(ctx context.Context, height uint64) error {
-	log := s.log.Named("ExpireTempSectors").With(zap.Uint64("height", height))
+// ExpireTempSectorsAtTip deletes the roots of temporary sectors that expired at
+// or before the last scanned index.
+func (s *Store) ExpireTempSectorsAtTip(ctx context.Context) error {
+	log := s.log.Named("ExpireTempSectors")
 	// delete in batches to avoid holding a lock on the table for too long
 	for i := 0; ; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		expired, err := s.batchExpireTempSectors(height)
+		expired, err := s.batchExpireTempSectors()
 		if err != nil {
 			return fmt.Errorf("failed to expire sectors: %w", err)
 		} else if expired == 0 {

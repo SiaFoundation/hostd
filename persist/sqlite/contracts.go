@@ -18,9 +18,15 @@ import (
 
 var _ contracts.ContractStore = (*Store)(nil)
 
-func (s *Store) batchExpireV2ContractSectors(height uint64) (expired int64, err error) {
+func (s *Store) batchExpireV2ContractSectors() (expired int64, err error) {
 	err = s.writeTransaction(func(tx *txn) (err error) {
-		expired, err = deleteExpiredV2ContractSectors(tx, height)
+		index, err := lastScannedIndex(tx)
+		if err != nil {
+			return fmt.Errorf("failed to get last scanned index: %w", err)
+		} else if index.Height < contracts.ReorgBuffer {
+			return nil
+		}
+		expired, err = deleteExpiredV2ContractSectors(tx, index.Height-contracts.ReorgBuffer)
 		if err != nil {
 			return fmt.Errorf("failed to delete contract sectors: %w", err)
 		}
@@ -434,16 +440,16 @@ func (s *Store) ContractActions(index types.ChainIndex, revisionBroadcastHeight 
 	return
 }
 
-// ExpireV2ContractSectors expires all sectors that are no longer covered by an
-// active contract.
-func (s *Store) ExpireV2ContractSectors(ctx context.Context, height uint64) error {
-	log := s.log.Named("ExpireV2ContractSectors").With(zap.Uint64("height", height))
+// ExpireV2ContractSectorsAtTip expires all sectors that are no longer covered by
+// an active contract as of the last scanned index, minus the reorg buffer.
+func (s *Store) ExpireV2ContractSectorsAtTip(ctx context.Context) error {
+	log := s.log.Named("ExpireV2ContractSectors")
 	// delete in batches to avoid holding a lock on the database for too long
 	for i := 0; ; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		expired, err := s.batchExpireV2ContractSectors(height)
+		expired, err := s.batchExpireV2ContractSectors()
 		if err != nil {
 			return fmt.Errorf("failed to prune sectors: %w", err)
 		} else if expired == 0 {

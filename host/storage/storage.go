@@ -1130,32 +1130,24 @@ func (vm *VolumeManager) StoreSector(root types.Hash256, data *[proto4.SectorSiz
 
 // ProcessActions processes the actions for the given chain index.
 func (vm *VolumeManager) ProcessActions(index types.ChainIndex) error {
-	vm.triggerTempSectorExpiry()
+	select {
+	case vm.expireSignal <- struct{}{}:
+	default: // already signaled
+	}
 	return nil
 }
 
-// triggerTempSectorExpiry wakes the expiry loop without blocking.
-func (vm *VolumeManager) triggerTempSectorExpiry() {
-	select {
-	case vm.expireSignal <- struct{}{}:
-	default:
-	}
-}
-
-// expireTempSectorsLoop removes temp sectors that expired before the current
-// tip.
+// expireTempSectorsLoop removes expired temp sectors on startup and whenever it
+// is signaled.
 func (vm *VolumeManager) expireTempSectorsLoop(ctx context.Context) {
 	for {
+		if err := vm.vs.ExpireTempSectorsAtTip(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			vm.log.Error("failed to expire temp sectors", zap.Error(err))
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-vm.expireSignal:
-			tip, err := vm.vs.Tip()
-			if err != nil {
-				vm.log.Error("failed to get tip", zap.Error(err))
-			} else if err := vm.vs.ExpireTempSectors(ctx, tip.Height); err != nil && !errors.Is(err, context.Canceled) {
-				vm.log.Error("failed to expire temp sectors", zap.Uint64("height", tip.Height), zap.Error(err))
-			}
 		}
 	}
 }
@@ -1187,8 +1179,6 @@ func NewVolumeManager(vs VolumeStore, opts ...VolumeManagerOption) (*VolumeManag
 		opt(vm)
 	}
 
-	// expire any backlog on startup instead of waiting for the next block
-	vm.triggerTempSectorExpiry()
 	ctx, cancel, err := vm.tg.AddContext(context.Background())
 	if err != nil {
 		return nil, err

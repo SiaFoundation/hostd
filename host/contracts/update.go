@@ -329,7 +329,10 @@ func (cm *Manager) ProcessActions(index types.ChainIndex) error {
 		}
 	}
 
-	cm.triggerSectorPruning()
+	select {
+	case cm.pruneSignal <- struct{}{}:
+	default: // already signaled
+	}
 
 	if index.Height < ReorgBuffer {
 		return nil
