@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"go.sia.tech/core/types"
+	"go.sia.tech/hostd/v2/host/contracts"
 	"go.sia.tech/hostd/v2/host/storage"
+	"go.sia.tech/hostd/v2/index"
 	"go.uber.org/zap"
 )
 
@@ -84,7 +86,7 @@ BEGIN SELECT RAISE(ABORT, 'injected reference failure'); END`)
 					t.Fatal(err)
 				}
 				assertTempSectorState(t, db, 1, 2, 0)
-				if err := db.ExpireTempSectors(context.Background(), 100); err != nil {
+				if err := expireTempSectorsAt(db, 100); err != nil {
 					t.Fatal(err)
 				}
 				assertTempSectorState(t, db, 1, 1, 0)
@@ -95,6 +97,66 @@ BEGIN SELECT RAISE(ABORT, 'injected reference failure'); END`)
 				assertTempSectorState(t, db, 0, 0, 0)
 			}
 		})
+	}
+}
+
+func setTip(db *Store, height uint64) error {
+	return db.UpdateChainState(func(tx index.UpdateTx) error {
+		return tx.SetLastIndex(types.ChainIndex{Height: height})
+	})
+}
+
+// expireTempSectorsAt expires temp sectors with the given cutoff height.
+func expireTempSectorsAt(db *Store, height uint64) error {
+	if err := setTip(db, height); err != nil {
+		return err
+	}
+	return db.ExpireTempSectorsAtTip(context.Background())
+}
+
+// expireV2ContractSectorsAt expires contract sectors with the given cutoff
+// height.
+func expireV2ContractSectorsAt(db *Store, height uint64) error {
+	if err := setTip(db, height+contracts.ReorgBuffer); err != nil {
+		return err
+	}
+	return db.ExpireV2ContractSectorsAtTip(context.Background())
+}
+
+func TestExpireTempSectorsFollowsTip(t *testing.T) {
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := addTestVolume(db, "test", 2); err != nil {
+		t.Fatal(err)
+	}
+
+	// one more reference than fits in a batch
+	root := types.Hash256{1}
+	for range sqlSectorBatchSize + 1 {
+		if err := db.AddTempSector(root, 10, func(storage.SectorLocation) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// every batch must use the current tip
+	for _, step := range []struct {
+		tip     uint64
+		expired int
+	}{
+		{10, sqlSectorBatchSize},
+		{9, 0}, // reorg between batches
+		{10, 1},
+	} {
+		if err := setTip(db, step.tip); err != nil {
+			t.Fatal(err)
+		} else if n, err := db.batchExpireTempSectors(); err != nil {
+			t.Fatal(err)
+		} else if n != step.expired {
+			t.Fatalf("tip %d: expected %d expired, got %d", step.tip, step.expired, n)
+		}
 	}
 }
 

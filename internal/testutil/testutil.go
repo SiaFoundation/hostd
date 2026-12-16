@@ -243,3 +243,41 @@ func NewHostNode(t testing.TB, pk types.PrivateKey, network *consensus.Network, 
 		Indexer:   idx,
 	}
 }
+
+// SetTip sets the last scanned index of the store to the given height.
+func SetTip(t testing.TB, db *sqlite.Store, height uint64) {
+	t.Helper()
+	if err := db.UpdateChainState(func(tx index.UpdateTx) error {
+		return tx.SetLastIndex(types.ChainIndex{Height: height})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ExpectHeight fails the test if want is not the next height received on ch.
+func ExpectHeight(t testing.TB, ch <-chan uint64, want uint64) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		if got != want {
+			t.Fatalf("expected height %d, got %d", want, got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for height %d", want)
+	}
+}
+
+// Within fails the test if fn does not return within d.
+func Within(t testing.TB, d time.Duration, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("call did not return within %v", d)
+	}
+}

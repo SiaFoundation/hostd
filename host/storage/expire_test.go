@@ -8,7 +8,7 @@ import (
 
 	"go.sia.tech/core/types"
 	"go.sia.tech/hostd/v2/host/storage"
-	"go.sia.tech/hostd/v2/index"
+	"go.sia.tech/hostd/v2/internal/testutil"
 	"go.sia.tech/hostd/v2/persist/sqlite"
 	"go.uber.org/zap/zaptest"
 )
@@ -20,14 +20,18 @@ type blockingVolumeStore struct {
 	release chan struct{}
 }
 
-func (s *blockingVolumeStore) ExpireTempSectors(ctx context.Context, height uint64) error {
-	s.started <- height
+func (s *blockingVolumeStore) ExpireTempSectorsAtTip(ctx context.Context) error {
+	tip, err := s.Store.Tip()
+	if err != nil {
+		return err
+	}
+	s.started <- tip.Height
 	select {
 	case <-s.release:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	return s.Store.ExpireTempSectors(ctx, height)
+	return s.Store.ExpireTempSectorsAtTip(ctx)
 }
 
 func TestTempSectorExpiryDoesNotBlockProcessActions(t *testing.T) {
@@ -44,51 +48,18 @@ func TestTempSectorExpiryDoesNotBlockProcessActions(t *testing.T) {
 		release: make(chan struct{}),
 	}
 
-	setTip := func(height uint64) {
-		t.Helper()
-		if err := db.UpdateChainState(func(tx index.UpdateTx) error {
-			return tx.SetLastIndex(types.ChainIndex{Height: height})
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	expectHeight := func(want uint64) {
-		t.Helper()
-		select {
-		case got := <-store.started:
-			if got != want {
-				t.Fatalf("expected expiry at height %d, got %d", want, got)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for expiry at height %d", want)
-		}
-	}
-	within := func(d time.Duration, fn func()) {
-		t.Helper()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			fn()
-		}()
-		select {
-		case <-done:
-		case <-time.After(d):
-			t.Fatalf("call did not return within %v", d)
-		}
-	}
-
 	// a backlog from before startup is expired without waiting for a block
-	setTip(10)
+	testutil.SetTip(t, db, 10)
 	vm, err := storage.NewVolumeManager(store, storage.WithLogger(log.Named("volumes")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectHeight(10)
+	testutil.ExpectHeight(t, store.started, 10)
 
 	// chain processing must not wait on the blocked expiry
-	setTip(20)
+	testutil.SetTip(t, db, 20)
 	for range 5 {
-		within(time.Second, func() {
+		testutil.Within(t, time.Second, func() {
 			if err := vm.ProcessActions(types.ChainIndex{Height: 20}); err != nil {
 				t.Error(err)
 			}
@@ -97,13 +68,13 @@ func TestTempSectorExpiryDoesNotBlockProcessActions(t *testing.T) {
 
 	// the queued signals coalesce into one run at the latest tip
 	store.release <- struct{}{}
-	expectHeight(20)
+	testutil.ExpectHeight(t, store.started, 20)
 
 	// closing cancels the in-progress run
-	within(5*time.Second, func() { vm.Close() })
+	testutil.Within(t, 5*time.Second, func() { vm.Close() })
 	select {
 	case h := <-store.started:
-		t.Fatalf("unexpected expiry at height %d after close", h)
+		t.Fatalf("unexpected expiry at tip %d after close", h)
 	default:
 	}
 }

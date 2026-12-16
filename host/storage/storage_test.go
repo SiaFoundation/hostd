@@ -15,7 +15,7 @@ import (
 	"go.sia.tech/core/types"
 	"go.sia.tech/hostd/v2/alerts"
 	"go.sia.tech/hostd/v2/host/storage"
-	"go.sia.tech/hostd/v2/index"
+	"go.sia.tech/hostd/v2/internal/testutil"
 	"go.sia.tech/hostd/v2/persist/sqlite"
 	"go.uber.org/zap/zaptest"
 	"lukechampine.com/frand"
@@ -346,10 +346,8 @@ func TestNoWritableStorageAlertSpaceFreed(t *testing.T) {
 
 	// expire the temp sector. The prune loop should free the space and
 	// dismiss the alert without a write attempt.
-	tip := types.ChainIndex{Height: 2}
-	if err := db.UpdateChainState(func(tx index.UpdateTx) error { return tx.SetLastIndex(tip) }); err != nil {
-		t.Fatal(err)
-	} else if err := vm.ProcessActions(tip); err != nil {
+	testutil.SetTip(t, db, 2)
+	if err := vm.ProcessActions(types.ChainIndex{Height: 2}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1426,13 +1424,15 @@ func TestStoragePrune(t *testing.T) {
 	assertUsedSectors(t, sectors)
 
 	// expire half the sectors
-	if err := db.ExpireTempSectors(context.Background(), 5); err != nil {
+	testutil.SetTip(t, db, 5)
+	if err := db.ExpireTempSectorsAtTip(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	assertUsedSectors(t, 5)
 
 	// expire the remaining sectors
-	if err := db.ExpireTempSectors(context.Background(), 10); err != nil {
+	testutil.SetTip(t, db, 10)
+	if err := db.ExpireTempSectorsAtTip(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	assertUsedSectors(t, 0)
