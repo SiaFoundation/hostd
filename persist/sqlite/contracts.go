@@ -457,10 +457,10 @@ func (s *Store) ExpireV2ContractSectorsAtTip(ctx context.Context) error {
 			}
 			log.Debug("removed sectors", zap.Int64("expired", expired), zap.Int("batch", batch))
 			batch++
-			jitterSleep(50 * time.Millisecond) // allow other transactions to run
 			if len(ids) < sqlSectorBatchSize {
 				break
 			}
+			jitterSleep(50 * time.Millisecond) // allow other transactions to run
 		}
 	}
 	return nil
