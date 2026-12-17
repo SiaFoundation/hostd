@@ -1668,6 +1668,7 @@ func TestV2SectorRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer node.Contracts.Close()
 
 	assertRoots(t, roots)
 }
