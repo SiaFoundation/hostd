@@ -713,7 +713,7 @@ func TestExpireV2ContractSectorsBatching(t *testing.T) {
 		t.Fatal(err)
 	} else if err := db.SetAvailable(volumeID, true); err != nil {
 		t.Fatal(err)
-	} else if err = db.GrowVolume(volumeID, 100); err != nil {
+	} else if err = db.GrowVolume(volumeID, 100+5*sqlSectorBatchSize); err != nil {
 		t.Fatal(err)
 	}
 
@@ -874,6 +874,80 @@ WHERE c.contract_id = $1`, encode(contractID)).Scan(&count)
 		}
 
 		// resolve c2 and expire its sectors
+		resolveContract(t, c2.ID, 200)
+		if err := expireV2ContractSectorsAt(db, 201); err != nil {
+			t.Fatal(err)
+		} else if n := countAllSectorRows(t); n != 0 {
+			t.Fatalf("expected 0 remaining sector roots, got %d", n)
+		}
+	})
+
+	// Verify that a run finds prunable rows behind more than a batch of
+	// retained rows and that stale candidates are not deleted.
+	t.Run("retained rows", func(t *testing.T) {
+		const retained = 3 * sqlSectorBatchSize
+		c1 := addV2Contract(t, db, renterKey, hostKey)
+		roots := storeSectors(t, retained+2*sqlSectorBatchSize)
+		c1.V2FileContract.RevisionNumber++
+		c1.V2FileContract.Filesize = proto4.SectorSize * uint64(len(roots))
+		if err := db.ReviseV2Contract(c1.ID, c1.V2FileContract, nil, roots, proto4.Usage{}); err != nil {
+			t.Fatal(err)
+		}
+
+		c2 := contracts.V2Contract{
+			ID: frand.Entropy256(),
+			V2FileContract: types.V2FileContract{
+				RenterPublicKey:  renterKey.PublicKey(),
+				HostPublicKey:    hostKey.PublicKey(),
+				Filesize:         c1.V2FileContract.Filesize,
+				ProofHeight:      200,
+				ExpirationHeight: 300,
+			},
+		}
+		if err := db.RenewV2Contract(c2, rhp4.TransactionSet{}, c1.ID); err != nil {
+			t.Fatal(err)
+		}
+		c2.V2FileContract.RevisionNumber++
+		c2.V2FileContract.Filesize = proto4.SectorSize * retained
+		if err := db.ReviseV2Contract(c2.ID, c2.V2FileContract, roots, roots[:retained], proto4.Usage{}); err != nil {
+			t.Fatal(err)
+		}
+		resolveContract(t, c1.ID, 100)
+
+		var m v2RootsMap
+		err := db.transaction(func(tx *txn) error {
+			return tx.QueryRow(`SELECT contract_v2_roots_map_id, contract_v2_roots_map_revision_number FROM contracts_v2 WHERE contract_id=$1`, encode(c1.ID)).Scan(&m.id, &m.revision)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// collect candidates, then revert the resolution before deleting them
+		ids, _, err := db.prunableV2SectorRoots(m, -1, 101)
+		if err != nil {
+			t.Fatal(err)
+		} else if len(ids) != sqlSectorBatchSize {
+			t.Fatalf("expected %d candidates, got %d", sqlSectorBatchSize, len(ids))
+		}
+		err = db.writeTransaction(func(tx *txn) error {
+			_, err := tx.Exec(`UPDATE contracts_v2 SET resolution_height=NULL, resolution_block_id=NULL, contract_status=$1 WHERE contract_id=$2`, contracts.V2ContractStatusActive, encode(c1.ID))
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		} else if n, err := db.deletePrunableV2SectorRoots(ids, 101); err != nil {
+			t.Fatal(err)
+		} else if n != 0 {
+			t.Fatalf("expected no stale candidates to be deleted, got %d", n)
+		}
+		resolveContract(t, c1.ID, 100)
+
+		if err := expireV2ContractSectorsAt(db, 101); err != nil {
+			t.Fatal(err)
+		} else if n := countAllSectorRows(t); n != retained {
+			t.Fatalf("expected %d remaining rows, got %d", retained, n)
+		}
+
 		resolveContract(t, c2.ID, 200)
 		if err := expireV2ContractSectorsAt(db, 201); err != nil {
 			t.Fatal(err)
@@ -1426,12 +1500,25 @@ func BenchmarkExpireV2ContractSectors(b *testing.B) {
 		b.Fatal(err)
 	}
 
+	maps, height, err := db.expiredV2RootsMaps()
+	if err != nil {
+		b.Fatal(err)
+	} else if len(maps) != 1 {
+		b.Fatalf("expected 1 expired contract, got %d", len(maps))
+	}
+
 	b.ResetTimer()
 	b.ReportAllocs()
 	b.ReportMetric(float64(contractSectors), "sectors")
 
+	after := int64(-1)
 	for range b.N {
-		n, err := db.batchExpireV2ContractSectors()
+		var ids []int64
+		ids, after, err = db.prunableV2SectorRoots(maps[0], after, height)
+		if err != nil {
+			b.Fatal(err)
+		}
+		n, err := db.deletePrunableV2SectorRoots(ids, height)
 		if err != nil {
 			b.Fatal(err)
 		} else if n != int64(sqlSectorBatchSize) {
@@ -1539,12 +1626,25 @@ func BenchmarkExpireV2ContractSectorsSuperseded(b *testing.B) {
 		b.Fatal(err)
 	}
 
+	maps, height, err := db.expiredV2RootsMaps()
+	if err != nil {
+		b.Fatal(err)
+	} else if len(maps) != 1 {
+		b.Fatalf("expected 1 expired contract, got %d", len(maps))
+	}
+
 	b.ResetTimer()
 	b.ReportAllocs()
 	b.ReportMetric(float64(contractSectors), "sectors")
 
+	after := int64(-1)
 	for range b.N {
-		n, err := db.batchExpireV2ContractSectors()
+		var ids []int64
+		ids, after, err = db.prunableV2SectorRoots(maps[0], after, height)
+		if err != nil {
+			b.Fatal(err)
+		}
+		n, err := db.deletePrunableV2SectorRoots(ids, height)
 		if err != nil {
 			b.Fatal(err)
 		} else if n != int64(sqlSectorBatchSize) {
