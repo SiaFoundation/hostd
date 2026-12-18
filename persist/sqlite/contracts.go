@@ -18,21 +18,9 @@ import (
 
 var _ contracts.ContractStore = (*Store)(nil)
 
-func (s *Store) batchExpireV2ContractSectors() (expired int64, err error) {
-	err = s.writeTransaction(func(tx *txn) (err error) {
-		index, err := lastScannedIndex(tx)
-		if err != nil {
-			return fmt.Errorf("failed to get last scanned index: %w", err)
-		} else if index.Height < contracts.ReorgBuffer {
-			return nil
-		}
-		expired, err = deleteExpiredV2ContractSectors(tx, index.Height-contracts.ReorgBuffer)
-		if err != nil {
-			return fmt.Errorf("failed to delete contract sectors: %w", err)
-		}
-		return nil
-	})
-	return
+// v2RootsMap identifies the sector roots stored for a single v2 contract.
+type v2RootsMap struct {
+	id, revision int64
 }
 
 // FirstContractHeight returns the height of the first active or pending
@@ -444,20 +432,67 @@ func (s *Store) ContractActions(index types.ChainIndex, revisionBroadcastHeight 
 // an active contract as of the last scanned index, minus the reorg buffer.
 func (s *Store) ExpireV2ContractSectorsAtTip(ctx context.Context) error {
 	log := s.log.Named("ExpireV2ContractSectors")
+	maps, height, err := s.expiredV2RootsMaps()
+	if err != nil {
+		return fmt.Errorf("failed to get expired contracts: %w", err)
+	}
 	// delete in batches to avoid holding a lock on the database for too long
-	for i := 0; ; i++ {
-		if err := ctx.Err(); err != nil {
-			return err
+	var batch int
+	for _, m := range maps {
+		after := int64(-1)
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var ids []int64
+			ids, after, err = s.prunableV2SectorRoots(m, after, height)
+			if err != nil {
+				return fmt.Errorf("failed to query prunable sectors: %w", err)
+			} else if len(ids) == 0 {
+				break
+			}
+			expired, err := s.deletePrunableV2SectorRoots(ids, height)
+			if err != nil {
+				return fmt.Errorf("failed to prune sectors: %w", err)
+			}
+			log.Debug("removed sectors", zap.Int64("expired", expired), zap.Int("batch", batch))
+			batch++
+			if len(ids) < sqlSectorBatchSize {
+				break
+			}
+			jitterSleep(50 * time.Millisecond) // allow other transactions to run
 		}
-		expired, err := s.batchExpireV2ContractSectors()
+	}
+	return nil
+}
+
+// expiredV2RootsMaps returns the roots maps of all expired v2 contracts and the
+// height below which resolved contracts are considered expired.
+func (s *Store) expiredV2RootsMaps() (maps []v2RootsMap, height uint64, err error) {
+	err = s.transaction(func(tx *txn) error {
+		index, err := lastScannedIndex(tx)
 		if err != nil {
-			return fmt.Errorf("failed to prune sectors: %w", err)
-		} else if expired == 0 {
+			return fmt.Errorf("failed to get last scanned index: %w", err)
+		} else if index.Height < contracts.ReorgBuffer {
 			return nil
 		}
-		log.Debug("removed sectors", zap.Int64("expired", expired), zap.Int("batch", i))
-		jitterSleep(50 * time.Millisecond) // allow other transactions to run
-	}
+		height = index.Height - contracts.ReorgBuffer
+		rows, err := tx.Query(`SELECT DISTINCT c.contract_v2_roots_map_id, c.contract_v2_roots_map_revision_number FROM contracts_v2 c
+WHERE (c.resolution_height < $1 OR c.contract_status = $2) AND EXISTS (
+	SELECT 1 FROM contract_v2_sector_roots csr
+	WHERE csr.contract_v2_roots_map_id = c.contract_v2_roots_map_id
+	AND csr.contract_v2_roots_map_revision_number = c.contract_v2_roots_map_revision_number
+)`, height, contracts.V2ContractStatusRejected)
+		if err != nil {
+			return err
+		}
+		maps, err = collectRows(rows, func(s scanner) (m v2RootsMap, err error) {
+			err = s.Scan(&m.id, &m.revision)
+			return
+		})
+		return err
+	})
+	return
 }
 
 // ExpiredV2Contracts returns the IDs of v2 contracts that were rejected or
@@ -495,47 +530,21 @@ func getContract(tx *txn, contractID int64) (contracts.Contract, error) {
 	return contract, err
 }
 
-func deleteExpiredV2ContractSectors(tx *txn, height uint64) (int64, error) {
-	// delete roots where the contract at that (map_id, revision_number) is
-	// expired and no active higher-revision contract depends on them
-	const expiredQuery = `DELETE FROM contract_v2_sector_roots
-WHERE id IN (SELECT csr.id FROM contract_v2_sector_roots csr
-INNER JOIN contracts_v2 c ON (
-	c.contract_v2_roots_map_id = csr.contract_v2_roots_map_id
-	AND c.contract_v2_roots_map_revision_number = csr.contract_v2_roots_map_revision_number
-)
-WHERE ((c.resolution_height IS NOT NULL AND c.resolution_height < $1) OR c.contract_status = $2)
-AND NOT EXISTS (
+// prunableV2RootPredicate matches roots (csr) of an expired contract that are no
+// longer needed by its renewals. $1 is the expiry height, $2 the rejected status.
+//
+// A root is prunable if either
+//   - no live contract at a higher revision covers its index
+//   - it was replaced at a higher revision and no live contract at an
+//     intermediate revision still resolves it
+const prunableV2RootPredicate = `(NOT EXISTS (
 	SELECT 1 FROM contracts_v2 c2
 	WHERE c2.contract_v2_roots_map_id = csr.contract_v2_roots_map_id
 	AND c2.contract_v2_roots_map_revision_number > csr.contract_v2_roots_map_revision_number
 	AND (c2.resolution_height IS NULL OR c2.resolution_height >= $1)
 	AND c2.contract_status != $2
 	AND csr.root_index < c2.sector_count
-)
-LIMIT $3);`
-	res, err := tx.Exec(expiredQuery, height, contracts.V2ContractStatusRejected, sqlSectorBatchSize)
-	if err != nil {
-		return 0, err
-	}
-	expired, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-
-	// delete roots that have been superseded by a replacement at a higher
-	// revision for the same root_index. These are from expired contracts
-	// that have an active higher-revision contract in the same renewal chain.
-	// A row is not superseded while a live contract at an intermediate
-	// revision still resolves it.
-	const supersededQuery = `DELETE FROM contract_v2_sector_roots
-WHERE id IN (SELECT csr.id FROM contract_v2_sector_roots csr
-INNER JOIN contracts_v2 c ON (
-	c.contract_v2_roots_map_id = csr.contract_v2_roots_map_id
-	AND c.contract_v2_roots_map_revision_number = csr.contract_v2_roots_map_revision_number
-)
-WHERE ((c.resolution_height IS NOT NULL AND c.resolution_height < $1) OR c.contract_status = $2)
-AND EXISTS (
+) OR EXISTS (
 	SELECT 1 FROM contract_v2_sector_roots csr2
 	WHERE csr2.contract_v2_roots_map_id = csr.contract_v2_roots_map_id
 	AND csr2.contract_v2_roots_map_revision_number > csr.contract_v2_roots_map_revision_number
@@ -549,17 +558,60 @@ AND EXISTS (
 		AND live.contract_status != $2
 		AND csr.root_index < live.sector_count
 	)
-)
-LIMIT $3)`
-	res, err = tx.Exec(supersededQuery, height, contracts.V2ContractStatusRejected, sqlSectorBatchSize)
-	if err != nil {
-		return 0, err
-	}
-	superseded, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return expired + superseded, nil
+))`
+
+// prunableV2SectorRoots returns the IDs of up to sqlSectorBatchSize prunable
+// roots with an index greater than after and the highest index returned. The
+// search is slow, so it must not run on the write connection.
+func (s *Store) prunableV2SectorRoots(m v2RootsMap, after int64, height uint64) (ids []int64, last int64, err error) {
+	const query = `SELECT csr.id, csr.root_index FROM contract_v2_sector_roots csr
+WHERE ` + prunableV2RootPredicate + `
+AND csr.contract_v2_roots_map_id = $3 AND csr.contract_v2_roots_map_revision_number = $4 AND csr.root_index > $5
+ORDER BY csr.root_index ASC
+LIMIT $6`
+	err = s.transaction(func(tx *txn) error {
+		rows, err := tx.Query(query, height, contracts.V2ContractStatusRejected, m.id, m.revision, after, sqlSectorBatchSize)
+		if err != nil {
+			return err
+		}
+		ids, err = collectRows(rows, func(s scanner) (id int64, err error) {
+			err = s.Scan(&id, &last)
+			return
+		})
+		return err
+	})
+	return
+}
+
+// deletePrunableV2SectorRoots deletes the roots with the given IDs. Roots that
+// are no longer prunable, e.g. due to a reorg, are skipped.
+func (s *Store) deletePrunableV2SectorRoots(ids []int64, height uint64) (deleted int64, err error) {
+	query := `DELETE FROM contract_v2_sector_roots AS csr
+WHERE EXISTS (
+	SELECT 1 FROM contracts_v2 c
+	WHERE c.contract_v2_roots_map_id = csr.contract_v2_roots_map_id
+	AND c.contract_v2_roots_map_revision_number = csr.contract_v2_roots_map_revision_number
+	AND (c.resolution_height < $1 OR c.contract_status = $2)
+) AND ` + prunableV2RootPredicate + `
+AND csr.id IN (` + queryPlaceHolders(len(ids)) + `)`
+	err = s.writeTransaction(func(tx *txn) error {
+		// the tip may have moved backward since height was computed
+		index, err := lastScannedIndex(tx)
+		if err != nil {
+			return fmt.Errorf("failed to get last scanned index: %w", err)
+		} else if index.Height < contracts.ReorgBuffer {
+			return nil
+		}
+		height := min(height, index.Height-contracts.ReorgBuffer)
+		args := append([]any{height, contracts.V2ContractStatusRejected}, queryArgs(ids)...)
+		res, err := tx.Exec(query, args...)
+		if err != nil {
+			return err
+		}
+		deleted, err = res.RowsAffected()
+		return err
+	})
+	return
 }
 
 // updateResolvedV2Contract clears a contract and returns its ID
