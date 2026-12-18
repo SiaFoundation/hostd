@@ -6,10 +6,10 @@ require (
 	github.com/aws/aws-sdk-go v1.55.8
 	github.com/cloudflare/cloudflare-go v0.119.0
 	github.com/google/go-github v17.0.0+incompatible
-	github.com/mattn/go-sqlite3 v1.14.54
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/shopspring/decimal v1.6.0
-	go.sia.tech/core v0.22.1
-	go.sia.tech/coreutils v0.25.6
+	go.sia.tech/core v0.22.2
+	go.sia.tech/coreutils v0.25.7
 	go.sia.tech/jape v0.14.5
 	go.sia.tech/web/hostd v0.70.1
 	go.uber.org/zap v1.28.0
@@ -41,13 +41,13 @@ require (
 	github.com/rogpeppe/go-internal v1.12.0 // indirect
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
 	go.etcd.io/bbolt v1.5.1 // indirect
-	go.sia.tech/mux v1.5.5 // indirect
+	go.sia.tech/mux v1.6.0 // indirect
 	go.sia.tech/web v0.0.0-20240610131903-5611d44a533e // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/arch v0.0.0-20210923205945-b76863e36670 // indirect
-	golang.org/x/crypto v0.60.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
-	golang.org/x/tools v0.53.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
+	golang.org/x/tools v0.54.0 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )
