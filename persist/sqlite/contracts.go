@@ -477,8 +477,12 @@ func (s *Store) expiredV2RootsMaps() (maps []v2RootsMap, height uint64, err erro
 			return nil
 		}
 		height = index.Height - contracts.ReorgBuffer
-		rows, err := tx.Query(`SELECT DISTINCT contract_v2_roots_map_id, contract_v2_roots_map_revision_number FROM contracts_v2
-WHERE resolution_height < $1 OR contract_status = $2`, height, contracts.V2ContractStatusRejected)
+		rows, err := tx.Query(`SELECT DISTINCT c.contract_v2_roots_map_id, c.contract_v2_roots_map_revision_number FROM contracts_v2 c
+WHERE (c.resolution_height < $1 OR c.contract_status = $2) AND EXISTS (
+	SELECT 1 FROM contract_v2_sector_roots csr
+	WHERE csr.contract_v2_roots_map_id = c.contract_v2_roots_map_id
+	AND csr.contract_v2_roots_map_revision_number = c.contract_v2_roots_map_revision_number
+)`, height, contracts.V2ContractStatusRejected)
 		if err != nil {
 			return err
 		}
@@ -590,8 +594,16 @@ WHERE EXISTS (
 	AND (c.resolution_height < $1 OR c.contract_status = $2)
 ) AND ` + prunableV2RootPredicate + `
 AND csr.id IN (` + queryPlaceHolders(len(ids)) + `)`
-	args := append([]any{height, contracts.V2ContractStatusRejected}, queryArgs(ids)...)
 	err = s.writeTransaction(func(tx *txn) error {
+		// the tip may have moved backward since height was computed
+		index, err := lastScannedIndex(tx)
+		if err != nil {
+			return fmt.Errorf("failed to get last scanned index: %w", err)
+		} else if index.Height < contracts.ReorgBuffer {
+			return nil
+		}
+		height := min(height, index.Height-contracts.ReorgBuffer)
+		args := append([]any{height, contracts.V2ContractStatusRejected}, queryArgs(ids)...)
 		res, err := tx.Exec(query, args...)
 		if err != nil {
 			return err
