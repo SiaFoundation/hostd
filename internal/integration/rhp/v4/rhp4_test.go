@@ -16,11 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"go.sia.tech/core/consensus"
 	proto4 "go.sia.tech/core/rhp/v4"
 	"go.sia.tech/core/types"
 	rhp4 "go.sia.tech/coreutils/rhp/v4"
 	"go.sia.tech/coreutils/rhp/v4/quic"
 	"go.sia.tech/coreutils/rhp/v4/siamux"
+	coretestutil "go.sia.tech/coreutils/testutil"
 	"go.sia.tech/coreutils/wallet"
 	"go.sia.tech/hostd/v2/certificates"
 	"go.sia.tech/hostd/v2/internal/testutil"
@@ -57,6 +59,24 @@ func (fs *fundAndSign) PublicKey() types.PublicKey {
 }
 func (fs *fundAndSign) Address() types.Address {
 	return fs.w.Address()
+}
+
+// newRenterWallet returns a funded wallet that follows the host's chain. The
+// renter can't share the host's wallet since host inputs must not use the
+// renter's key.
+func newRenterWallet(tb testing.TB, hn *testutil.HostNode, n *consensus.Network) *wallet.SingleAddressWallet {
+	tb.Helper()
+
+	store := coretestutil.NewEphemeralWalletStore()
+	w, err := wallet.NewSingleAddressWallet(types.GeneratePrivateKey(), hn.Chain, store, &testutil.MockSyncer{})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { w.Close() })
+	tb.Cleanup(hn.Chain.OnReorg(func(types.ChainIndex) { syncWallet(tb, hn.Chain, w, store) }))
+
+	testutil.MineAndSync(tb, hn, w.Address(), int(n.MaturityDelay+20))
+	return w
 }
 
 func testRenterHostPair(tb testing.TB, hostKey types.PrivateKey, hn *testutil.HostNode, log *zap.Logger) rhp4.TransportClient {
@@ -183,6 +203,7 @@ func TestFormContract(t *testing.T) {
 	w := hn.Wallet
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	withTransports(t, hostKey, hn, func(t *testing.T, transport rhp4.TransportClient) {
 		settings, err := rhp4.RPCSettings(context.Background(), transport)
@@ -190,11 +211,11 @@ func TestFormContract(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		fundAndSign := &fundAndSign{w, renterKey}
+		fundAndSign := &fundAndSign{renterWallet, renterKey}
 		renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 			RenterPublicKey: renterKey.PublicKey(),
-			RenterAddress:   w.Address(),
+			RenterAddress:   renterWallet.Address(),
 			Allowance:       renterAllowance,
 			Collateral:      hostCollateral,
 			ProofHeight:     cm.Tip().Height + 50,
@@ -235,6 +256,7 @@ func TestRPCRefreshPartialRollover(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, log.Named("renterhost"))
 
@@ -242,7 +264,7 @@ func TestRPCRefreshPartialRollover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 
 	assertRefreshValues := func(t *testing.T, prices proto4.HostPrices, origin, refresh types.V2FileContract, newAllowance, newCollateral types.Currency) {
 		t.Helper()
@@ -299,7 +321,7 @@ func TestRPCRefreshPartialRollover(t *testing.T) {
 
 		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 			RenterPublicKey: renterKey.PublicKey(),
-			RenterAddress:   w.Address(),
+			RenterAddress:   renterWallet.Address(),
 			Allowance:       renterAllowance,
 			Collateral:      hostCollateral,
 			ProofHeight:     cm.Tip().Height + 50,
@@ -560,6 +582,7 @@ func TestRPCRefreshFullRollover(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, log.Named("renterhost"))
 
@@ -567,14 +590,14 @@ func TestRPCRefreshFullRollover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 
 	formContractUploadSector := func(t *testing.T, renterAllowance, hostCollateral, accountBalance types.Currency) rhp4.ContractRevision {
 		t.Helper()
 
 		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 			RenterPublicKey: renterKey.PublicKey(),
-			RenterAddress:   w.Address(),
+			RenterAddress:   renterWallet.Address(),
 			Allowance:       renterAllowance,
 			Collateral:      hostCollateral,
 			ProofHeight:     cm.Tip().Height + 50,
@@ -696,6 +719,7 @@ func TestRPCRenew(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, zap.NewNop())
 
@@ -703,14 +727,14 @@ func TestRPCRenew(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 
 	formContractUploadSector := func(t *testing.T, renterAllowance, hostCollateral, accountBalance types.Currency) rhp4.ContractRevision {
 		t.Helper()
 
 		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 			RenterPublicKey: renterKey.PublicKey(),
-			RenterAddress:   w.Address(),
+			RenterAddress:   renterWallet.Address(),
 			Allowance:       renterAllowance,
 			Collateral:      hostCollateral,
 			ProofHeight:     cm.Tip().Height + 50,
@@ -948,6 +972,7 @@ func TestReplenishAccounts(t *testing.T) {
 	w := hn.Wallet
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, log.Named("renterhost"))
 
@@ -956,11 +981,11 @@ func TestReplenishAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -1073,6 +1098,7 @@ func TestAccounts(t *testing.T) {
 	w := hn.Wallet
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, zap.NewNop())
 
@@ -1081,11 +1107,11 @@ func TestAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -1166,6 +1192,7 @@ func TestReadWriteSector(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, zap.NewNop())
 
@@ -1174,11 +1201,11 @@ func TestReadWriteSector(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -1242,6 +1269,7 @@ func TestReadSectorPartial(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, zap.NewNop())
 
@@ -1250,11 +1278,11 @@ func TestReadSectorPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -1347,6 +1375,7 @@ func TestAppendSectors(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, zap.NewNop())
 
@@ -1355,11 +1384,11 @@ func TestAppendSectors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -1470,6 +1499,7 @@ func TestVerifySector(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, zap.NewNop())
 
@@ -1478,11 +1508,11 @@ func TestVerifySector(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -1543,6 +1573,7 @@ func TestRPCFreeSectors(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, zap.NewNop())
 
@@ -1551,11 +1582,11 @@ func TestRPCFreeSectors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -1650,6 +1681,7 @@ func TestRPCSectorRoots(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, zap.NewNop())
 
@@ -1658,11 +1690,11 @@ func TestRPCSectorRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -1741,6 +1773,7 @@ func TestPrune(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, log.Named("transport"))
 
@@ -1749,11 +1782,11 @@ func TestPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + proto4.TempSectorDuration + 10,
@@ -1854,6 +1887,7 @@ func TestMaxSectorBatchSize(t *testing.T) {
 	}
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	rs := rhp4.NewServer(hostKey, hn.Chain, hn.Contracts, hn.Wallet, hn.Settings, hn.Volumes, rhp4.WithPriceTableValidity(10*time.Minute))
 	defer rs.Close()
@@ -1876,11 +1910,11 @@ func TestMaxSectorBatchSize(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -2028,6 +2062,7 @@ func TestPools(t *testing.T) {
 	w := hn.Wallet
 
 	testutil.MineAndSync(t, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(t, hn, n)
 
 	transport := testRenterHostPair(t, hostKey, hn, log.Named("renterhost"))
 
@@ -2036,10 +2071,10 @@ func TestPools(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       types.Siacoins(100),
 		Collateral:      types.Siacoins(200),
 		ProofHeight:     cm.Tip().Height + 50,
@@ -2148,6 +2183,7 @@ func BenchmarkWrite(b *testing.B) {
 	}
 
 	testutil.MineAndSync(b, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(b, hn, n)
 
 	transport := testRenterHostPair(b, hostKey, hn, zap.NewNop())
 
@@ -2156,11 +2192,11 @@ func BenchmarkWrite(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -2220,6 +2256,7 @@ func BenchmarkRead(b *testing.B) {
 	}
 
 	testutil.MineAndSync(b, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(b, hn, n)
 
 	transport := testRenterHostPair(b, hostKey, hn, zap.NewNop())
 
@@ -2228,11 +2265,11 @@ func BenchmarkRead(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
@@ -2304,6 +2341,7 @@ func BenchmarkContractUpload(b *testing.B) {
 	}
 
 	testutil.MineAndSync(b, hn, w.Address(), int(n.MaturityDelay+20))
+	renterWallet := newRenterWallet(b, hn, n)
 
 	transport := testRenterHostPair(b, hostKey, hn, zap.NewNop())
 
@@ -2312,11 +2350,11 @@ func BenchmarkContractUpload(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	fundAndSign := &fundAndSign{w, renterKey}
+	fundAndSign := &fundAndSign{renterWallet, renterKey}
 	renterAllowance, hostCollateral := types.Siacoins(100), types.Siacoins(200)
 	formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 		RenterPublicKey: renterKey.PublicKey(),
-		RenterAddress:   w.Address(),
+		RenterAddress:   renterWallet.Address(),
 		Allowance:       renterAllowance,
 		Collateral:      hostCollateral,
 		ProofHeight:     cm.Tip().Height + 50,
