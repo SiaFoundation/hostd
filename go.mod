@@ -9,7 +9,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/shopspring/decimal v1.6.0
 	go.sia.tech/core v0.22.2
-	go.sia.tech/coreutils v0.25.7
+	go.sia.tech/coreutils v0.25.8
 	go.sia.tech/jape v0.14.5
 	go.sia.tech/web/hostd v0.70.1
 	go.uber.org/zap v1.28.0
@@ -45,7 +45,7 @@ require (
 	go.sia.tech/web v0.0.0-20240610131903-5611d44a533e // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/arch v0.0.0-20210923205945-b76863e36670 // indirect
-	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/tools v0.54.0 // indirect
