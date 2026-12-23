@@ -116,6 +116,12 @@ func (cm *Manager) V2FileContractElement(id types.FileContractID) (types.ChainIn
 	return cm.store.V2ContractElement(id)
 }
 
+// V2ContractPayoutExists returns true if a renewed or unresolved contract with
+// the given renter key and total payout exists.
+func (cm *Manager) V2ContractPayoutExists(renterKey types.PublicKey, payout types.Currency) (bool, error) {
+	return cm.store.V2ContractPayoutExists(renterKey, payout)
+}
+
 // AddContract stores the provided contract, should error if the contract
 // already exists.
 func (cm *Manager) AddContract(revision SignedRevision, formationSet []types.Transaction, lockedCollateral types.Currency, initialUsage Usage) error {
