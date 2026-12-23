@@ -40,6 +40,9 @@ type (
 
 		// V2ContractElement returns the latest v2 state element with the given ID.
 		V2ContractElement(types.FileContractID) (types.ChainIndex, types.V2FileContractElement, error)
+		// V2ContractPayoutExists returns true if a renewed or unresolved contract
+		// with the given renter key and total payout exists.
+		V2ContractPayoutExists(renterKey types.PublicKey, payout types.Currency) (bool, error)
 		// V2Contracts returns a paginated list of v2 contracts sorted by expiration
 		// asc.
 		V2Contracts(V2ContractFilter) ([]V2Contract, int, error)

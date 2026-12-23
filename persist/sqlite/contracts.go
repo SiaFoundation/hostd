@@ -112,6 +112,39 @@ WHERE c.contract_id=?`
 	return
 }
 
+// V2ContractPayoutExists returns true if a renewed or unresolved contract with
+// the given renter key and total payout exists.
+func (s *Store) V2ContractPayoutExists(renterKey types.PublicKey, payout types.Currency) (exists bool, err error) {
+	err = s.transaction(func(tx *txn) error {
+		exists = false // reset in case of retry
+		// renewed_to is cleared when a renewal is rejected, renewed_from isn't
+		const query = `SELECT c.raw_revision
+FROM contracts_v2 c
+INNER JOIN contract_renters r ON (c.renter_id = r.id)
+WHERE r.public_key=$1 AND (c.resolution_height IS NULL OR c.contract_status=$2
+	OR EXISTS (SELECT 1 FROM contracts_v2 rn WHERE rn.renewed_from=c.id))`
+		rows, err := tx.Query(query, encode(renterKey), contracts.V2ContractStatusRenewed)
+		if err != nil {
+			return fmt.Errorf("failed to query contracts: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var fc types.V2FileContract
+			if err := rows.Scan(decode(&fc)); err != nil {
+				return fmt.Errorf("failed to scan contract: %w", err)
+			}
+			// revisions can't change the total payout
+			if fc.RenterOutput.Value.Add(fc.HostOutput.Value).Equals(payout) {
+				exists = true
+				return nil
+			}
+		}
+		return rows.Err()
+	})
+	return
+}
+
 // V2Contract returns the contract with the given ID.
 func (s *Store) V2Contract(id types.FileContractID) (contract contracts.V2Contract, err error) {
 	err = s.transaction(func(tx *txn) error {

@@ -539,6 +539,136 @@ func TestV2DuplicateContracts(t *testing.T) {
 	}
 }
 
+func TestV2ContractPayoutExists(t *testing.T) {
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	renterKey := types.GeneratePrivateKey().PublicKey()
+	newContract := func(renter, host uint32) contracts.V2Contract {
+		return contracts.V2Contract{
+			ID: frand.Entropy256(),
+			V2FileContract: types.V2FileContract{
+				RenterPublicKey: renterKey,
+				RenterOutput:    types.SiacoinOutput{Value: types.Siacoins(renter)},
+				HostOutput:      types.SiacoinOutput{Value: types.Siacoins(host)},
+			},
+		}
+	}
+	assertExists := func(key types.PublicKey, payout uint32, expected bool) {
+		t.Helper()
+		if exists, err := db.V2ContractPayoutExists(key, types.Siacoins(payout)); err != nil {
+			t.Fatal(err)
+		} else if exists != expected {
+			t.Fatalf("expected %v, got %v", expected, exists)
+		}
+	}
+	resolve := func(id types.FileContractID, status contracts.V2ContractStatus) {
+		t.Helper()
+		if err := db.writeTransaction(func(tx *txn) error {
+			_, err := tx.Exec(`UPDATE contracts_v2 SET contract_status=$1, resolution_height=1, resolution_block_id=$2 WHERE contract_id=$3`, status, encode(types.BlockID{1}), encode(id))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertExists(renterKey, 3, false)
+
+	// unresolved
+	c1 := newContract(1, 2)
+	if err := db.AddV2Contract(c1, rhp4.TransactionSet{}); err != nil {
+		t.Fatal(err)
+	}
+	assertExists(renterKey, 3, true)
+	assertExists(renterKey, 4, false)
+	assertExists(types.GeneratePrivateKey().PublicKey(), 3, false)
+
+	// resolved without renewal
+	resolve(c1.ID, contracts.V2ContractStatusSuccessful)
+	assertExists(renterKey, 3, false)
+
+	// resolved by renewal
+	c2, c3 := newContract(2, 3), newContract(3, 4)
+	if err := db.AddV2Contract(c2, rhp4.TransactionSet{}); err != nil {
+		t.Fatal(err)
+	} else if err := db.RenewV2Contract(c3, rhp4.TransactionSet{}, c2.ID); err != nil {
+		t.Fatal(err)
+	}
+	resolve(c2.ID, contracts.V2ContractStatusRenewed)
+	assertExists(renterKey, 5, true)
+	assertExists(renterKey, 7, true)
+}
+
+func TestV2ContractPayoutExistsRejectedRenewal(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	renterKey := types.GeneratePrivateKey().PublicKey()
+	newContract := func(renter, host uint32) contracts.V2Contract {
+		return contracts.V2Contract{
+			ID: frand.Entropy256(),
+			V2FileContract: types.V2FileContract{
+				RenterPublicKey: renterKey,
+				RenterOutput:    types.SiacoinOutput{Value: types.Siacoins(renter)},
+				HostOutput:      types.SiacoinOutput{Value: types.Siacoins(host)},
+			},
+		}
+	}
+	assertExists := func(payout uint32) {
+		t.Helper()
+		if exists, err := db.V2ContractPayoutExists(renterKey, types.Siacoins(payout)); err != nil {
+			t.Fatal(err)
+		} else if !exists {
+			t.Fatalf("expected payout %v to exist", payout)
+		}
+	}
+
+	// add a confirmed contract and renew it
+	c1, c2 := newContract(1, 2), newContract(3, 4)
+	if err := db.AddV2Contract(c1, rhp4.TransactionSet{}); err != nil {
+		t.Fatal(err)
+	} else if err := db.writeTransaction(func(tx *txn) error {
+		_, err := tx.Exec(`UPDATE contracts_v2 SET contract_status=$1, confirmation_index=$2 WHERE contract_id=$3`, contracts.V2ContractStatusActive, encode(types.ChainIndex{Height: 1}), encode(c1.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	} else if err := db.RenewV2Contract(c2, rhp4.TransactionSet{}, c1.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// reject the renewal
+	if err := db.writeTransaction(func(tx *txn) error {
+		rejected, err := rejectV2Contracts(tx, types.ChainIndex{Height: 20}, 10, log)
+		if err != nil {
+			return err
+		} else if len(rejected) != 1 || rejected[0] != c2.ID {
+			return fmt.Errorf("expected only %v to be rejected, got %v", c2.ID, rejected)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertExists(3)
+	assertExists(7)
+
+	// the payout still counts after the renewed contract resolves
+	if err := db.writeTransaction(func(tx *txn) error {
+		_, err := tx.Exec(`UPDATE contracts_v2 SET contract_status=$1, resolution_height=1, resolution_block_id=$2 WHERE contract_id=$3`, contracts.V2ContractStatusSuccessful, encode(types.BlockID{1}), encode(c1.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertExists(3)
+	assertExists(7)
+}
+
 func TestReviseV2ContractConsistency(t *testing.T) {
 	log := zaptest.NewLogger(t)
 	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), log)
