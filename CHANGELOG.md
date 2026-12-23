@@ -1,3 +1,9 @@
+## 2.13.2 (2026-12-23)
+
+### Fixes
+
+- Update go.sia.tech/coreutils to v0.25.9.
+
 ## 2.13.1 (2026-12-22)
 
 ### Fixes
