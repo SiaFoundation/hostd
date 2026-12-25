@@ -62,11 +62,8 @@ CREATE TABLE volume_sectors (
 	sector_writes INTEGER NOT NULL DEFAULT 0,
 	UNIQUE (volume_id, volume_index)
 );
-CREATE INDEX volume_sectors_sector_writes_volume_id_sector_id_volume_index_compound ON volume_sectors(sector_writes ASC, volume_id, sector_id, volume_index) WHERE sector_id IS NULL;
+CREATE INDEX volume_sectors_free ON volume_sectors(volume_id, sector_writes, volume_index) WHERE sector_id IS NULL;
 CREATE INDEX volume_sectors_volume_id_sector_id ON volume_sectors(volume_id, sector_id);
-CREATE INDEX volume_sectors_volume_id ON volume_sectors(volume_id);
-CREATE INDEX volume_sectors_volume_index ON volume_sectors(volume_index ASC);
-CREATE INDEX volume_sectors_sector_id ON volume_sectors(sector_id);
 
 CREATE TABLE volume_sector_locks (
 	volume_sector_id INTEGER PRIMARY KEY REFERENCES volume_sectors(id) ON DELETE CASCADE
@@ -353,7 +350,8 @@ CREATE TABLE host_settings (
 	ddns_update_v6 BOOLEAN NOT NULL,
 	ddns_opts BLOB,
 	registry_limit INTEGER NOT NULL,
-	sector_cache_size INTEGER NOT NULL DEFAULT 0
+	sector_cache_size INTEGER NOT NULL DEFAULT 0,
+	volume_distribution TEXT NOT NULL DEFAULT 'distribute'
 );
 
 CREATE TABLE host_pinned_settings (
