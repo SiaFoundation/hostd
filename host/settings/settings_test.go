@@ -67,4 +67,19 @@ func TestSettings(t *testing.T) {
 	} else if !reflect.DeepEqual(sm.Settings(), updated) {
 		t.Fatal("settings not equal to updated")
 	}
+
+	invalid := updated
+	invalid.VolumeDistribution = "invalid"
+	if err := sm.UpdateSettings(invalid); err == nil {
+		t.Fatal("expected invalid volume distribution to be rejected")
+	} else if !reflect.DeepEqual(sm.Settings(), updated) {
+		t.Fatal("settings changed after rejected update")
+	}
+
+	updated.VolumeDistribution = settings.VolumeDistributionFill
+	if err := sm.UpdateSettings(updated); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(sm.Settings(), updated) {
+		t.Fatal("settings not equal to updated")
+	}
 }

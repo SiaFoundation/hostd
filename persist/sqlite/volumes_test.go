@@ -14,6 +14,7 @@ import (
 	"go.sia.tech/core/types"
 	rhp4 "go.sia.tech/coreutils/rhp/v4"
 	"go.sia.tech/hostd/v2/host/contracts"
+	"go.sia.tech/hostd/v2/host/settings"
 	"go.sia.tech/hostd/v2/host/storage"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
@@ -31,6 +32,190 @@ func addTestVolume(db *Store, name string, size uint64) (storage.Volume, error) 
 		return storage.Volume{}, fmt.Errorf("failed to set volume available: %w", err)
 	}
 	return db.Volume(volumeID)
+}
+
+func storeTestSector(t *testing.T, db *Store) (loc storage.SectorLocation) {
+	t.Helper()
+	err := db.AddTempSector(frand.Entropy256(), 100, func(l storage.SectorLocation) error {
+		loc = l
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func TestVolumeDistributionFill(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.UpdateSettings(settings.Settings{VolumeDistribution: settings.VolumeDistributionFill}); err != nil {
+		t.Fatal(err)
+	}
+
+	const sectors = 4
+	first, err := addTestVolume(db, "first", sectors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unavailable, err := addTestVolume(db, "unavailable", sectors)
+	if err != nil {
+		t.Fatal(err)
+	} else if err := db.SetAvailable(unavailable.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	last, err := addTestVolume(db, "last", sectors)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, volume := range []storage.Volume{first, last} {
+		for i := range uint64(sectors) {
+			loc := storeTestSector(t, db)
+			if loc.Volume != volume.ID || loc.Index != i {
+				t.Fatalf("expected volume %d index %d, got %+v", volume.ID, i, loc)
+			}
+		}
+	}
+}
+
+func TestVolumeDistributionDistribute(t *testing.T) {
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("configured=%v", configured), func(t *testing.T) {
+			db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			if configured {
+				if err := db.UpdateSettings(settings.Settings{VolumeDistribution: settings.VolumeDistributionDistribute}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			small, err := addTestVolume(db, "small", 100)
+			if err != nil {
+				t.Fatal(err)
+			} else if _, err := addTestVolume(db, "large", 900); err != nil {
+				t.Fatal(err)
+			}
+
+			// a tenth of the free space is in the small volume
+			var n int
+			for range 200 {
+				if storeTestSector(t, db).Volume == small.ID {
+					n++
+				}
+			}
+			if n == 0 || n > 60 {
+				t.Fatalf("expected about 20 of 200 sectors in the small volume, got %d", n)
+			}
+		})
+	}
+}
+
+func TestStoreSectorRetry(t *testing.T) {
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.UpdateSettings(settings.Settings{VolumeDistribution: settings.VolumeDistributionFill}); err != nil {
+		t.Fatal(err)
+	}
+	bad, err := addTestVolume(db, "bad", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := addTestVolume(db, "good", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var attempts []int64
+	err = db.AddTempSector(frand.Entropy256(), 100, func(loc storage.SectorLocation) error {
+		attempts = append(attempts, loc.Volume)
+		if loc.Volume == bad.ID {
+			return errors.New("write failed")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(attempts, []int64{bad.ID, good.ID}) {
+		t.Fatalf("expected a retry in volume %d, got %v", good.ID, attempts)
+	}
+}
+
+func TestFailedWriteRotatesLocation(t *testing.T) {
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const sectors = 4
+	if _, err := addTestVolume(db, "test", sectors); err != nil {
+		t.Fatal(err)
+	}
+
+	writeErr := errors.New("write failed")
+	for i := range uint64(2 * sectors) {
+		err := db.AddTempSector(frand.Entropy256(), 100, func(loc storage.SectorLocation) error {
+			if loc.Index != i%sectors {
+				t.Fatalf("expected index %d, got %d", i%sectors, loc.Index)
+			}
+			return writeErr
+		})
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("expected write error, got %v", err)
+		}
+	}
+}
+
+// TestEmptyLocationLockedVolume ensures a volume whose empty locations are all
+// reserved by in-flight writes is skipped.
+func TestEmptyLocationLockedVolume(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.UpdateSettings(settings.Settings{VolumeDistribution: settings.VolumeDistributionFill}); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := addTestVolume(db, "first", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := addTestVolume(db, "second", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = db.AddTempSector(frand.Entropy256(), 100, func(loc storage.SectorLocation) error {
+		if loc.Volume != first.ID {
+			t.Fatalf("expected volume %d, got %+v", first.ID, loc)
+		}
+		// the only location in the first volume is locked
+		if loc := storeTestSector(t, db); loc.Volume != second.ID {
+			t.Fatalf("expected volume %d, got %+v", second.ID, loc)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestVolumeSetReadOnly(t *testing.T) {
@@ -1425,6 +1610,42 @@ func BenchmarkStoreSector(b *testing.B) {
 	defer db.Close()
 
 	_, err = addTestVolume(db, "test", sectors)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	b.ReportMetric(float64(b.N), "sectors")
+
+	for i := 0; i < b.N; i++ {
+		err := db.AddTempSector(frand.Entropy256(), 100, func(loc storage.SectorLocation) error { return nil })
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkStoreSectorReadOnlyVolume stores sectors while an older read-only
+// volume has empty locations.
+func BenchmarkStoreSectorReadOnlyVolume(b *testing.B) {
+	const sectorsPerTiB uint64 = (1 << 40) / (1 << 22)
+
+	log := zaptest.NewLogger(b)
+	db, err := OpenDatabase(filepath.Join(b.TempDir(), "test.db"), log)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+
+	readOnly, err := addTestVolume(db, "readonly", sectorsPerTiB)
+	if err != nil {
+		b.Fatal(err)
+	} else if err := db.SetReadOnly(readOnly.ID, true); err != nil {
+		b.Fatal(err)
+	}
+
+	_, err = addTestVolume(db, "test", max(sectorsPerTiB, uint64(b.N)))
 	if err != nil {
 		b.Fatal(err)
 	}

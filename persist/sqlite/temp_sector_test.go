@@ -192,16 +192,11 @@ func TestAddTempSectorConcurrentRoot(t *testing.T) {
 				}
 				return nil
 			})
-			refs := 2
-			if failFirst {
-				refs = 1
-				if !errors.Is(err, writeErr) {
-					t.Fatalf("expected write error, got %v", err)
-				}
-			} else if err != nil {
+			// a failed first write uses the completed copy
+			if err != nil {
 				t.Fatal(err)
 			}
-			assertTempSectorState(t, db, 1, refs, 0)
+			assertTempSectorState(t, db, 1, 2, 0)
 			if loc, err := db.SectorLocation(root); err != nil {
 				t.Fatal(err)
 			} else if loc.ID != winner.ID {
@@ -211,7 +206,7 @@ func TestAddTempSectorConcurrentRoot(t *testing.T) {
 			if err := db.AddTempSector(types.Hash256{2}, 100, func(storage.SectorLocation) error { return nil }); err != nil {
 				t.Fatal(err)
 			}
-			assertTempSectorState(t, db, 2, refs+1, 0)
+			assertTempSectorState(t, db, 2, 3, 0)
 		})
 	}
 }

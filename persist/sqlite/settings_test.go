@@ -19,7 +19,7 @@ import (
 
 func randomSettings() settings.Settings {
 	return settings.Settings{
-		AcceptingContracts:   frand.Intn(1) == 1,
+		AcceptingContracts:   frand.Intn(2) == 1,
 		NetAddress:           hex.EncodeToString(frand.Bytes(64)),
 		MaxContractDuration:  uint64(frand.Intn(math.MaxInt)),
 		ContractPrice:        types.NewCurrency(frand.Uint64n(math.MaxUint64), frand.Uint64n(math.MaxUint64)),
@@ -45,10 +45,10 @@ func randomPinnedSettings() pin.PinnedSettings {
 	return pin.PinnedSettings{
 		Currency:      hex.EncodeToString(frand.Bytes(3)),
 		Threshold:     frand.Float64(),
-		Storage:       pin.Pin{Pinned: frand.Intn(1) == 1, Value: frand.Float64()},
-		Ingress:       pin.Pin{Pinned: frand.Intn(1) == 1, Value: frand.Float64()},
-		Egress:        pin.Pin{Pinned: frand.Intn(1) == 1, Value: frand.Float64()},
-		MaxCollateral: pin.Pin{Pinned: frand.Intn(1) == 1, Value: frand.Float64()},
+		Storage:       pin.Pin{Pinned: frand.Intn(2) == 1, Value: frand.Float64()},
+		Ingress:       pin.Pin{Pinned: frand.Intn(2) == 1, Value: frand.Float64()},
+		Egress:        pin.Pin{Pinned: frand.Intn(2) == 1, Value: frand.Float64()},
+		MaxCollateral: pin.Pin{Pinned: frand.Intn(2) == 1, Value: frand.Float64()},
 	}
 }
 
@@ -88,6 +88,7 @@ func TestSettings(t *testing.T) {
 
 	// set initial settings
 	initial := randomSettings()
+	initial.VolumeDistribution = settings.VolumeDistributionFill
 	if err := db.UpdateSettings(initial); err != nil {
 		t.Fatal(err)
 	}

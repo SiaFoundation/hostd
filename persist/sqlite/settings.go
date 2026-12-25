@@ -56,7 +56,7 @@ func (s *Store) Settings() (config settings.Settings, err error) {
 	max_collateral, storage_price, egress_price, ingress_price,
 	max_account_balance, max_account_age, price_table_validity, max_contract_duration, window_size,
 	ingress_limit, egress_limit, registry_limit, ddns_provider, ddns_update_v4, ddns_update_v6, ddns_opts, sector_cache_size,
-	syncer_ingress_limit, syncer_egress_limit
+	syncer_ingress_limit, syncer_egress_limit, volume_distribution
 FROM host_settings;`
 
 	err = s.transaction(func(tx *txn) error {
@@ -71,7 +71,7 @@ FROM host_settings;`
 			&result.AccountExpiry, &result.PriceTableValidity, &result.MaxContractDuration, &result.WindowSize,
 			&result.IngressLimit, &result.EgressLimit, &result.MaxRegistryEntries,
 			&result.DDNS.Provider, &result.DDNS.IPv4, &result.DDNS.IPv6, &dyndnsBuf, &result.SectorCacheSize,
-			&result.SyncerIngressLimit, &result.SyncerEgressLimit)
+			&result.SyncerIngressLimit, &result.SyncerEgressLimit, &result.VolumeDistribution)
 		if errors.Is(err, sql.ErrNoRows) {
 			return settings.ErrNoSettings
 		} else if err != nil {
@@ -96,15 +96,15 @@ func (s *Store) UpdateSettings(settings settings.Settings) error {
 		egress_price, ingress_price, max_account_balance,
 		max_account_age, price_table_validity, max_contract_duration, window_size, ingress_limit,
 		egress_limit, registry_limit, ddns_provider, ddns_update_v4, ddns_update_v6, ddns_opts, sector_cache_size,
-		syncer_ingress_limit, syncer_egress_limit)
-		VALUES (0, 0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+		syncer_ingress_limit, syncer_egress_limit, volume_distribution)
+		VALUES (0, 0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
 ON CONFLICT (id) DO UPDATE SET (settings_revision,
 	accepting_contracts, net_address, contract_price, base_rpc_price,
 	sector_access_price, collateral_multiplier, max_collateral, storage_price,
 	egress_price, ingress_price, max_account_balance,
 	max_account_age, price_table_validity, max_contract_duration, window_size, ingress_limit,
 	egress_limit, registry_limit, ddns_provider, ddns_update_v4, ddns_update_v6, ddns_opts, sector_cache_size,
-	syncer_ingress_limit, syncer_egress_limit) = (
+	syncer_ingress_limit, syncer_egress_limit, volume_distribution) = (
 	settings_revision + 1, EXCLUDED.accepting_contracts, EXCLUDED.net_address,
 	EXCLUDED.contract_price, EXCLUDED.base_rpc_price, EXCLUDED.sector_access_price,
 	EXCLUDED.collateral_multiplier, EXCLUDED.max_collateral, EXCLUDED.storage_price,
@@ -112,7 +112,7 @@ ON CONFLICT (id) DO UPDATE SET (settings_revision,
 	EXCLUDED.max_account_age, EXCLUDED.price_table_validity, EXCLUDED.max_contract_duration, EXCLUDED.window_size,
 	EXCLUDED.ingress_limit, EXCLUDED.egress_limit, EXCLUDED.registry_limit, EXCLUDED.ddns_provider,
 	EXCLUDED.ddns_update_v4, EXCLUDED.ddns_update_v6, EXCLUDED.ddns_opts, EXCLUDED.sector_cache_size,
-	EXCLUDED.syncer_ingress_limit, EXCLUDED.syncer_egress_limit);`
+	EXCLUDED.syncer_ingress_limit, EXCLUDED.syncer_egress_limit, EXCLUDED.volume_distribution);`
 	var dnsOptsBuf []byte
 	if settings.DDNS.Provider != "" {
 		var err error
@@ -132,7 +132,7 @@ ON CONFLICT (id) DO UPDATE SET (settings_revision,
 			settings.AccountExpiry, settings.PriceTableValidity, settings.MaxContractDuration, settings.WindowSize,
 			settings.IngressLimit, settings.EgressLimit, settings.MaxRegistryEntries,
 			settings.DDNS.Provider, settings.DDNS.IPv4, settings.DDNS.IPv6, dnsOptsBuf, settings.SectorCacheSize,
-			settings.SyncerIngressLimit, settings.SyncerEgressLimit)
+			settings.SyncerIngressLimit, settings.SyncerEgressLimit, settings.VolumeDistribution)
 		if err != nil {
 			return fmt.Errorf("failed to update settings: %w", err)
 		}

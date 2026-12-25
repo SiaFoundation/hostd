@@ -60,10 +60,11 @@ type (
 		MigrateSectors(ctx context.Context, volumeID int64, min uint64, fn MigrateFunc) (migrated, failed int, err error)
 		// AddTempSector adds a temporary reference to a sector. If the sector
 		// is not stored, fn is called with an empty location and the sector is
-		// published with its reference after fn succeeds. If a concurrent
-		// upload completes the same root first, its copy is used and the
-		// reservation is released. If no space is available,
-		// ErrNotEnoughStorage is returned.
+		// published with its reference after fn succeeds. If fn fails, it is
+		// called again with a location in each remaining writable volume
+		// before its error is returned. If a concurrent upload completes the
+		// same root first, its copy is used and the reservation is released.
+		// If no space is available, ErrNotEnoughStorage is returned.
 		AddTempSector(root types.Hash256, expiration uint64, fn StoreFunc) error
 		// RemoveSector removes the metadata of a sector and returns its
 		// location in the volume.
