@@ -30,6 +30,13 @@ const (
 	defaultBurstSize = 256 * (1 << 20) // 256 MiB
 
 	dnsUpdateFrequency = 30 * time.Second
+
+	// VolumeDistributionDistribute distributes new sectors between writable
+	// volumes in proportion to their free space.
+	VolumeDistributionDistribute = "distribute"
+	// VolumeDistributionFill fills one writable volume before moving to the
+	// next.
+	VolumeDistributionFill = "fill"
 )
 
 type (
@@ -128,6 +135,10 @@ type (
 		// DNS settings
 		DDNS DNSSettings `json:"ddns"`
 
+		// VolumeDistribution controls how new sectors are distributed between
+		// storage volumes.
+		VolumeDistribution string `json:"volumeDistribution"`
+
 		// Deprecated: the sector cache was removed and the value is ignored.
 		SectorCacheSize uint32 `json:"sectorCacheSize"`
 
@@ -194,6 +205,8 @@ var (
 		WindowSize:        144,                 // 144 blocks
 
 		MaxRegistryEntries: 0,
+
+		VolumeDistribution: VolumeDistributionDistribute,
 	}
 	// ErrNoSettings must be returned by the store if the host has no settings yet
 	ErrNoSettings = errors.New("no settings found")
@@ -287,6 +300,12 @@ func (m *ConfigManager) UpdateSettings(s Settings) error {
 		if err := validateHostname(s.NetAddress); err != nil {
 			return fmt.Errorf("failed to validate net address: %w", err)
 		}
+	}
+
+	switch s.VolumeDistribution {
+	case VolumeDistributionDistribute, VolumeDistributionFill:
+	default:
+		return fmt.Errorf("invalid volume distribution %q", s.VolumeDistribution)
 	}
 
 	m.mu.Lock()

@@ -5,12 +5,20 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"go.sia.tech/core/types"
+	"go.sia.tech/hostd/v2/host/settings"
 	"go.sia.tech/hostd/v2/host/storage"
 	"go.uber.org/zap"
+	"lukechampine.com/frand"
 )
+
+type writableVolume struct {
+	ID   int64
+	Free uint64
+}
 
 func forceDeleteVolumeSectors(tx *txn, volumeID int64) (removed, lost int64, err error) {
 	const query = `DELETE FROM volume_sectors WHERE id IN (SELECT id FROM volume_sectors WHERE volume_id=$1 ORDER BY volume_index DESC LIMIT $2) RETURNING sector_id IS NULL AS empty`
@@ -154,35 +162,10 @@ WHERE v.id=$1`
 }
 
 // AddTempSector adds a temporary reference to a sector, storing it first if
-// necessary.
+// necessary. If fn fails, it is called again with a location in each
+// remaining writable volume before its error is returned.
 func (s *Store) AddTempSector(root types.Hash256, expiration uint64, fn storage.StoreFunc) error {
 	var location storage.SectorLocation
-	var exists bool
-	err := s.writeTransaction(func(tx *txn) error {
-		exists = false
-		var sectorID int64
-		err := tx.QueryRow(`SELECT ss.id FROM stored_sectors ss
-INNER JOIN volume_sectors vs ON vs.sector_id=ss.id
-WHERE ss.sector_root=$1`, encode(root)).Scan(&sectorID)
-		if err == nil {
-			exists = true
-			return addTempSector(tx, sectorID, expiration)
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("failed to check existing sector: %w", err)
-		}
-		location, err = emptyLocation(tx)
-		if err != nil {
-			return fmt.Errorf("failed to get empty location: %w", err)
-		}
-		location.Root = root
-		return lockVolumeSector(tx, location.ID)
-	})
-	if err != nil {
-		return err
-	} else if exists {
-		return nil
-	}
-
 	cleanup := func(cause error) error {
 		if err := s.writeTransaction(func(tx *txn) error {
 			return releaseVolumeSector(tx, location.ID)
@@ -191,11 +174,48 @@ WHERE ss.sector_root=$1`, encode(root)).Scan(&sectorID)
 		}
 		return cause
 	}
-	if err := fn(location); err != nil {
-		return cleanup(err)
+
+	var failed []int64
+	var writeErr error
+	for {
+		var exists bool
+		err := s.writeTransaction(func(tx *txn) error {
+			exists = false
+			var sectorID int64
+			err := tx.QueryRow(`SELECT ss.id FROM stored_sectors ss
+INNER JOIN volume_sectors vs ON vs.sector_id=ss.id
+WHERE ss.sector_root=$1`, encode(root)).Scan(&sectorID)
+			if err == nil {
+				exists = true
+				return addTempSector(tx, sectorID, expiration)
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("failed to check existing sector: %w", err)
+			}
+			location, err = emptyLocation(tx, failed)
+			if err != nil {
+				return fmt.Errorf("failed to get empty location: %w", err)
+			}
+			location.Root = root
+			return lockVolumeSector(tx, location.ID)
+		})
+		if writeErr != nil && errors.Is(err, storage.ErrNotEnoughStorage) {
+			return writeErr
+		} else if err != nil {
+			return err
+		} else if exists {
+			return nil
+		}
+
+		if writeErr = fn(location); writeErr == nil {
+			break
+		}
+		failed = append(failed, location.Volume)
+		if err := cleanup(nil); err != nil {
+			return errors.Join(writeErr, err)
+		}
 	}
 
-	err = s.writeTransaction(func(tx *txn) error {
+	err := s.writeTransaction(func(tx *txn) error {
 		sectorID, err := insertSectorDBID(tx, root)
 		if err != nil {
 			return fmt.Errorf("failed to insert sector: %w", err)
@@ -584,31 +604,84 @@ WHERE v.sector_id=$1`
 	return
 }
 
-// emptyLocation returns an empty location in a writable volume. If there is no
-// space available, ErrNotEnoughStorage is returned.
-func emptyLocation(tx *txn) (loc storage.SectorLocation, err error) {
-	const query = `SELECT vs.id, vs.volume_id, vs.volume_index
-	FROM volume_sectors vs INDEXED BY volume_sectors_sector_writes_volume_id_sector_id_volume_index_compound
-	INNER JOIN storage_volumes sv ON (sv.id=vs.volume_id)
-	WHERE vs.sector_id IS NULL AND sv.available=true AND sv.read_only=false
-		AND NOT EXISTS (SELECT 1 FROM volume_sector_locks l WHERE l.volume_sector_id=vs.id)
-	ORDER BY vs.sector_writes ASC
-	LIMIT 1;`
-	err = tx.QueryRow(query).Scan(&loc.ID, &loc.Volume, &loc.Index)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = storage.ErrNotEnoughStorage
+// weightedShuffle orders the volumes randomly. The chance of a volume being
+// next is proportional to its free sectors.
+func weightedShuffle(volumes []writableVolume) {
+	var total uint64
+	for _, v := range volumes {
+		total += v.Free
+	}
+	for i := 0; i < len(volumes)-1; i++ {
+		n := frand.Uint64n(total)
+		j := i
+		for ; n >= volumes[j].Free; j++ {
+			n -= volumes[j].Free
+		}
+		total -= volumes[j].Free
+		volumes[i], volumes[j] = volumes[j], volumes[i]
+	}
+}
+
+// writableVolumes returns the volumes with free space that accept new sectors
+// in the order they should be tried. Hosts without settings distribute.
+func writableVolumes(tx *txn) ([]writableVolume, error) {
+	var distribution string
+	err := tx.QueryRow(`SELECT volume_distribution FROM host_settings`).Scan(&distribution)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("failed to get volume distribution: %w", err)
+	}
+
+	rows, err := tx.Query(`SELECT id, total_sectors-used_sectors FROM storage_volumes WHERE available=true AND read_only=false AND used_sectors < total_sectors ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query writable volumes: %w", err)
+	}
+	volumes, err := collectRows(rows, func(s scanner) (v writableVolume, err error) {
+		err = s.Scan(&v.ID, &v.Free)
 		return
-	} else if err != nil {
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan writable volumes: %w", err)
+	}
+	if distribution != settings.VolumeDistributionFill {
+		weightedShuffle(volumes)
+	}
+	return volumes, nil
+}
+
+// emptyLocation returns an empty location in a writable volume that is not
+// excluded. If there is no space available, ErrNotEnoughStorage is returned.
+func emptyLocation(tx *txn, exclude []int64) (loc storage.SectorLocation, err error) {
+	volumes, err := writableVolumes(tx)
+	if err != nil {
+		return storage.SectorLocation{}, err
+	}
+
+	const query = `SELECT vs.id, vs.volume_id, vs.volume_index
+	FROM volume_sectors vs INDEXED BY volume_sectors_free
+	WHERE vs.volume_id=$1 AND vs.sector_id IS NULL
+		AND NOT EXISTS (SELECT 1 FROM volume_sector_locks l WHERE l.volume_sector_id=vs.id)
+	ORDER BY vs.sector_writes ASC, vs.volume_index ASC
+	LIMIT 1;`
+	for _, volume := range volumes {
+		if slices.Contains(exclude, volume.ID) {
+			continue
+		}
+		err = tx.QueryRow(query, volume.ID).Scan(&loc.ID, &loc.Volume, &loc.Index)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // no unlocked empty location in the volume
+		} else if err != nil {
+			return storage.SectorLocation{}, err
+		}
+		_, err = tx.Exec(`UPDATE volume_sectors SET sector_writes=sector_writes+1 WHERE id=$1`, loc.ID)
 		return
 	}
-	_, err = tx.Exec(`UPDATE volume_sectors SET sector_writes=sector_writes+1 WHERE id=$1`, loc.ID)
-	return
+	return storage.SectorLocation{}, storage.ErrNotEnoughStorage
 }
 
 // emptyLocationForMigration returns an empty location in a writable volume. If there is no
 // space available, ErrNotEnoughStorage is returned.
 func emptyLocationForMigration(tx *txn, volumeID int64, maxIndex uint64) (loc storage.SectorLocation, err error) {
-	loc, err = emptyLocation(tx)
+	loc, err = emptyLocation(tx, nil)
 	if !errors.Is(err, storage.ErrNotEnoughStorage) {
 		return // either a db error or a valid location
 	} else if maxIndex == 0 {
