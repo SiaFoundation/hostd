@@ -13,6 +13,22 @@ import (
 	"go.uber.org/zap"
 )
 
+// migrateVersion58 restores the locations missing below the highest index of
+// each volume and repairs volume sizes that drifted from them.
+func migrateVersion58(tx *txn, log *zap.Logger) error {
+	_, err := tx.Exec(`
+WITH RECURSIVE missing(volume_id, volume_index) AS (
+	SELECT volume_id, MAX(volume_index) FROM volume_sectors GROUP BY volume_id HAVING COUNT(*) <= MAX(volume_index)
+	UNION ALL
+	SELECT volume_id, volume_index-1 FROM missing WHERE volume_index > 0
+)
+INSERT OR IGNORE INTO volume_sectors (volume_id, volume_index) SELECT volume_id, volume_index FROM missing;`)
+	if err != nil {
+		return fmt.Errorf("failed to restore volume locations: %w", err)
+	}
+	return recalcVolumeMetrics(tx, log)
+}
+
 // migrateVersion57 repairs wallet balances and account metrics. RHP4
 // spending did not decrement the account balance metric, and accounts
 // created by pool attachments were not counted.
@@ -1641,4 +1657,5 @@ var migrations = []func(tx *txn, log *zap.Logger) error{
 	migrateVersion55,
 	migrateVersion56,
 	migrateVersion57,
+	migrateVersion58,
 }
