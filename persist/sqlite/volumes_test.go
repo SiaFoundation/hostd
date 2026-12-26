@@ -520,6 +520,31 @@ func TestShrinkVolume(t *testing.T) {
 	}
 }
 
+// TestGrowVolumeInterruptedRemoval ensures a volume whose removal stopped
+// partway can be grown back to its original size.
+func TestGrowVolumeInterruptedRemoval(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force=%v", force), func(t *testing.T) {
+			db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			volume, err := addTestVolume(db, "test", 2*sqlSectorBatchSize)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, _, err := db.batchRemoveVolumeSectors(volume.ID, force); err != nil {
+				t.Fatal(err)
+			} else if err := db.GrowVolume(volume.ID, 2*sqlSectorBatchSize); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestMigrateSourceNotPruned(t *testing.T) {
 	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"), zap.NewNop())
 	if err != nil {
