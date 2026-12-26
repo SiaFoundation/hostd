@@ -966,3 +966,38 @@ func TestMigrateV57(t *testing.T) {
 		t.Fatalf("migration changed historical wallet metrics: %+v", m.Wallet)
 	}
 }
+
+func TestMigrateV58(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	fp := filepath.Join(t.TempDir(), "hostd.sqlite3")
+	store := initDBVersion(t, fp, 57, log)
+
+	const sectors = 12
+	volume, err := addTestVolume(store, "test", sectors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.writeTransaction(func(tx *txn) error {
+		if _, err := tx.Exec(`DELETE FROM volume_sectors WHERE volume_id=$1 AND volume_index < 5`, volume.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE storage_volumes SET total_sectors=total_sectors-5 WHERE id=$1`, volume.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	} else if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err = OpenDatabase(fp, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if v, err := store.Volume(volume.ID); err != nil {
+		t.Fatal(err)
+	} else if v.TotalSectors != sectors {
+		t.Fatalf("expected %v total sectors, got %v", sectors, v.TotalSectors)
+	}
+}
