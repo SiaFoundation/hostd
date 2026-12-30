@@ -1,8 +1,10 @@
 package api_test
 
 import (
+	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -94,6 +96,31 @@ func startAPI(t testing.TB, sk types.PrivateKey, host *testutil.HostNode, log *z
 
 	client := api.NewClient("http://"+l.Addr().String(), "test")
 	return client
+}
+
+// failingWallet is a wallet that cannot broadcast transactions.
+type failingWallet struct {
+	*wallet.SingleAddressWallet
+}
+
+func (failingWallet) BroadcastV2TransactionSet(types.ChainIndex, []types.V2Transaction) error {
+	return errors.New("broadcast failed")
+}
+
+func TestWalletSendBroadcastError(t *testing.T) {
+	log := zap.NewNop()
+	n, genesis := testutil.V2Network()
+	hostKey := types.GeneratePrivateKey()
+	host := testutil.NewHostNode(t, hostKey, n, genesis, log)
+	testutil.MineAndSync(t, host, host.Wallet.Address(), int(n.MaturityDelay+5))
+
+	s := httptest.NewServer(api.NewServer("test", hostKey.PublicKey(), host.Chain, host.Syncer, host.Contracts, host.Volumes, failingWallet{host.Wallet}, host.Store, host.Settings, host.Indexer, api.WithLogger(log)))
+	defer s.Close()
+
+	client := api.NewClient(s.URL, "")
+	if _, err := client.SendSiacoins(types.Address{1}, types.Siacoins(1), false); err == nil || !strings.Contains(err.Error(), "broadcast failed") {
+		t.Fatalf("expected the broadcast error, got %v", err)
+	}
 }
 
 func TestConsensusEndpoints(t *testing.T) {

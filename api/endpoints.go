@@ -600,7 +600,8 @@ func (a *api) handlePOSTWalletSend(jc jape.Context) {
 		return
 	}
 	// verify the transaction and add it to the transaction pool
-	if err := a.wallet.BroadcastV2TransactionSet(basis, txnset); err != nil {
+	err = a.wallet.BroadcastV2TransactionSet(basis, txnset)
+	if !a.checkServerError(jc, "failed to broadcast transaction set", err) {
 		a.wallet.ReleaseInputs(nil, []types.V2Transaction{txn})
 		return
 	}
