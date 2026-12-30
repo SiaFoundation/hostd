@@ -1,0 +1,5 @@
+version: 1
+description: "Is this change low-complexity, standard or sensitive?"
+model: opus
+outputs:
+  risk: { type: ordinal, values: [low, standard, sensitive] }
