@@ -381,7 +381,7 @@ func TestContracts(t *testing.T) {
 		},
 	}
 
-	if err := db.AddContract(contract, []types.Transaction{}, types.ZeroCurrency, contracts.Usage{}, 0); err != nil {
+	if err := db.AddContract(contract, []types.Transaction{}, types.ZeroCurrency, contracts.Usage{}, 50); err != nil {
 		t.Fatal(err)
 	}
 
@@ -414,6 +414,36 @@ func TestContracts(t *testing.T) {
 	} else if count != 0 {
 		t.Fatal("expected no contracts")
 	}
+
+	heightTests := []struct {
+		name   string
+		filter contracts.ContractFilter
+		count  int
+		err    bool
+	}{
+		{"negotiation height in range", contracts.ContractFilter{MinNegotiationHeight: 40, MaxNegotiationHeight: 60}, 1, false},
+		{"negotiation height equal", contracts.ContractFilter{MinNegotiationHeight: 50, MaxNegotiationHeight: 50}, 1, false},
+		{"negotiation height out of range", contracts.ContractFilter{MinNegotiationHeight: 60, MaxNegotiationHeight: 70}, 0, false},
+		{"negotiation height inverted", contracts.ContractFilter{MinNegotiationHeight: 60, MaxNegotiationHeight: 40}, 0, true},
+		{"expiration height in range", contracts.ContractFilter{MinExpirationHeight: 50, MaxExpirationHeight: 250}, 1, false},
+		{"expiration height out of range", contracts.ContractFilter{MinExpirationHeight: 300, MaxExpirationHeight: 400}, 0, false},
+		{"expiration height inverted", contracts.ContractFilter{MinExpirationHeight: 250, MaxExpirationHeight: 50}, 0, true},
+	}
+	for _, tc := range heightTests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, count, err := db.Contracts(tc.filter)
+			if tc.err {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			} else if err != nil {
+				t.Fatal(err)
+			} else if len(c) != tc.count || count != tc.count {
+				t.Fatalf("expected %d contracts, got %d and count %d", tc.count, len(c), count)
+			}
+		})
+	}
 }
 
 func TestV2Contracts(t *testing.T) {
@@ -445,6 +475,7 @@ func TestV2Contracts(t *testing.T) {
 			ProofHeight:      100,
 			ExpirationHeight: 200,
 		},
+		NegotiationHeight: 50,
 	}
 
 	if err := db.AddV2Contract(contract, rhp4.TransactionSet{}); err != nil {
@@ -479,6 +510,36 @@ func TestV2Contracts(t *testing.T) {
 		t.Fatal("expected no contracts")
 	} else if count != 0 {
 		t.Fatal("expected no contracts")
+	}
+
+	heightTests := []struct {
+		name   string
+		filter contracts.V2ContractFilter
+		count  int
+		err    bool
+	}{
+		{"negotiation height in range", contracts.V2ContractFilter{MinNegotiationHeight: 40, MaxNegotiationHeight: 60}, 1, false},
+		{"negotiation height equal", contracts.V2ContractFilter{MinNegotiationHeight: 50, MaxNegotiationHeight: 50}, 1, false},
+		{"negotiation height out of range", contracts.V2ContractFilter{MinNegotiationHeight: 60, MaxNegotiationHeight: 70}, 0, false},
+		{"negotiation height inverted", contracts.V2ContractFilter{MinNegotiationHeight: 60, MaxNegotiationHeight: 40}, 0, true},
+		{"expiration height in range", contracts.V2ContractFilter{MinExpirationHeight: 50, MaxExpirationHeight: 250}, 1, false},
+		{"expiration height out of range", contracts.V2ContractFilter{MinExpirationHeight: 300, MaxExpirationHeight: 400}, 0, false},
+		{"expiration height inverted", contracts.V2ContractFilter{MinExpirationHeight: 250, MaxExpirationHeight: 50}, 0, true},
+	}
+	for _, tc := range heightTests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, count, err := db.V2Contracts(tc.filter)
+			if tc.err {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			} else if err != nil {
+				t.Fatal(err)
+			} else if len(c) != tc.count || count != tc.count {
+				t.Fatalf("expected %d contracts, got %d and count %d", tc.count, len(c), count)
+			}
+		})
 	}
 }
 
