@@ -122,10 +122,29 @@ func (f *volumeDataFile) Truncate(size int64) error { return f.file.Truncate(siz
 // Close closes the file.
 func (f *volumeDataFile) Close() error { return f.file.Close() }
 
+// Remove closes the file before deleting it, since Windows does not allow
+// deleting an open file. If another instance opens the file after it is closed,
+// deleting it fails.
+func (f *volumeDataFile) Remove() error {
+	if err := f.Close(); err != nil {
+		return err
+	} else if err := os.Remove(f.file.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // openVolumeData uses unbuffered I/O when supported, falling back to buffered I/O
 // when the file's alignment cannot be determined or unbuffered opening fails.
 func openVolumeData(name string, flag int, perm os.FileMode) (volumeData, error) {
-	return openVolumeDataWithInfo(name, flag, perm, windows.GetFileInformationByHandleEx)
+	d, err := openVolumeDataWithInfo(name, flag, perm, windows.GetFileInformationByHandleEx)
+	if err != nil {
+		return nil, err
+	} else if err := lockVolumeFile(d.file); err != nil {
+		d.Close()
+		return nil, err
+	}
+	return d, nil
 }
 
 func openVolumeDataWithInfo(name string, flag int, perm os.FileMode, queryInfo func(windows.Handle, uint32, *byte, uint32) error) (*volumeDataFile, error) {

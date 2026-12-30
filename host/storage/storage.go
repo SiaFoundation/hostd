@@ -14,6 +14,7 @@ import (
 	"go.sia.tech/core/types"
 	"go.sia.tech/coreutils/threadgroup"
 	"go.sia.tech/hostd/v2/alerts"
+	"go.sia.tech/hostd/v2/internal/filelock"
 	"go.uber.org/zap"
 	"lukechampine.com/frand"
 )
@@ -138,7 +139,9 @@ func (vm *VolumeManager) loadVolumes() error {
 	for _, vol := range volumes {
 		// if the volume has not been loaded yet, create a new volume
 		v := vm.initVolume(vol.ID, vol.LocalPath, VolumeStatusUnavailable, nil)
-		if err := v.OpenVolume(vol.LocalPath, false); err != nil {
+		if err := v.OpenVolume(vol.LocalPath); errors.Is(err, filelock.ErrLocked) {
+			return fmt.Errorf("failed to open volume %q: %w", vol.LocalPath, err)
+		} else if err != nil {
 			v.appendError(fmt.Errorf("failed to open volume: %w", err))
 			vm.log.Error("unable to open volume", zap.Error(err), zap.Int64("id", vol.ID), zap.String("path", vol.LocalPath))
 			// mark the volume as unavailable
@@ -462,9 +465,7 @@ func (vm *VolumeManager) Close() error {
 	vm.recorder.Flush()
 	// sync and close all open volumes
 	for id, vol := range vm.volumes {
-		if err := vol.Sync(); err != nil {
-			vm.log.Error("failed to sync volume", zap.Int64("id", id), zap.Error(err))
-		} else if err := vol.Close(); err != nil {
+		if err := vol.Close(); err != nil {
 			vm.log.Error("failed to close volume", zap.Int64("id", id), zap.Error(err))
 		}
 		delete(vm.volumes, id)
@@ -561,13 +562,16 @@ func (vm *VolumeManager) AddVolume(ctx context.Context, localPath string, maxSec
 		return Volume{}, fmt.Errorf("failed to stat volume file: %w", err)
 	}
 
-	d, err := openVolumeData(localPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+	d, err := openVolumeData(localPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0666)
 	if err != nil {
 		return Volume{}, fmt.Errorf("failed to create volume file: %w", err)
 	}
 
 	volumeID, err := vm.vs.AddVolume(localPath, false)
 	if err != nil {
+		if err := d.Remove(); err != nil {
+			vm.log.Error("failed to remove volume file", zap.String("path", localPath), zap.Error(err))
+		}
 		return Volume{}, fmt.Errorf("failed to add volume to store: %w", err)
 	}
 
@@ -655,18 +659,35 @@ func (vm *VolumeManager) RemoveVolume(ctx context.Context, id int64, force bool,
 		return fmt.Errorf("volume %v not found", id)
 	}
 
+	// a volume locked by another instance can't be removed. If it can't be
+	// opened for any other reason, it can only be removed by force.
+	if err := vol.OpenVolume(vol.Location()); err != nil && !errors.Is(err, os.ErrNotExist) && (!force || errors.Is(err, filelock.ErrLocked)) {
+		return fmt.Errorf("failed to open volume: %w", err)
+	}
+
 	oldStatus := vol.Status()
 	if err := vol.SetStatus(VolumeStatusRemoving); err != nil {
 		return fmt.Errorf("failed to set volume status: %w", err)
 	}
+	resetStatus := func() {
+		if oldStatus == VolumeStatusUnavailable {
+			// the volume was only opened to remove it
+			if err := vol.Close(); err != nil {
+				log.Error("failed to close volume", zap.Error(err))
+			}
+		}
+		vol.SetStatus(oldStatus)
+	}
 
 	stat, err := vm.vs.Volume(id)
 	if err != nil {
+		resetStatus()
 		return fmt.Errorf("failed to get volume: %w", err)
 	}
 
 	// set the volume to read-only to prevent new sectors from being added
 	if err := vm.vs.SetReadOnly(id, true); err != nil {
+		resetStatus()
 		return fmt.Errorf("failed to set volume %v to read-only: %w", id, err)
 	}
 	vm.updateNoWritableStorageAlert(nil)
@@ -727,14 +748,17 @@ func (vm *VolumeManager) RemoveVolume(ctx context.Context, id int64, force bool,
 				updateRemovalAlert("Failed to remove volume", alerts.SeverityError, err)
 				return err
 			}
+			vm.mu.Lock()
 			delete(vm.volumes, id)
+			vm.mu.Unlock()
 
-			// close the volume file and remove it from disk
-			if err := vol.Close(); err != nil {
-				log.Error("failed to close volume", zap.Error(err))
-				updateRemovalAlert("Failed to close volume files", alerts.SeverityError, err)
-				return err
-			} else if err := os.Remove(stat.LocalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			// remove the volume file from disk. The volume is reopened if it
+			// was closed by a shutdown so that only a locked file is deleted.
+			err := vol.OpenVolume(stat.LocalPath)
+			if err == nil {
+				err = vol.Remove()
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				log.Error("failed to remove volume file", zap.Error(err))
 				updateRemovalAlert("Failed to delete volume file", alerts.SeverityError, err)
 				return err
@@ -744,7 +768,7 @@ func (vm *VolumeManager) RemoveVolume(ctx context.Context, id int64, force bool,
 		}
 
 		err := doMigration()
-		vol.SetStatus(oldStatus)
+		resetStatus()
 		vm.updateNoWritableStorageAlert(nil)
 		select {
 		case result <- err:
@@ -1188,20 +1212,20 @@ func NewVolumeManager(vs VolumeStore, opts ...VolumeManagerOption) (*VolumeManag
 		vm.expireTempSectorsLoop(ctx)
 	}()
 
+	pruneCtx, pruneCancel, err := vm.tg.AddContext(context.Background())
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	go func() {
-		ctx, cancel, err := vm.tg.AddContext(context.Background())
-		if err != nil {
-			vm.log.Debug("failed to start pruning thread", zap.Error(err))
-			return
-		}
-		defer cancel()
+		defer pruneCancel()
 
 		for {
 			select {
-			case <-ctx.Done():
+			case <-pruneCtx.Done():
 				return
 			case <-time.After(vm.pruneInterval):
-				if err := vm.vs.PruneSectors(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				if err := vm.vs.PruneSectors(pruneCtx); err != nil && !errors.Is(err, context.Canceled) {
 					vm.log.Error("failed to prune sectors", zap.Error(err))
 				}
 				// expired temp sectors and pruned sectors free space without
@@ -1218,7 +1242,7 @@ func NewVolumeManager(vs VolumeStore, opts ...VolumeManagerOption) (*VolumeManag
 	}
 
 	if err := vm.loadVolumes(); err != nil {
-		vm.tg.Stop()
+		vm.Close() // release the locks on any opened volumes
 		return nil, err
 	}
 	go vm.recorder.Run(vm.tg.Done())

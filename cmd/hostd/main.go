@@ -18,6 +18,7 @@ import (
 	"go.sia.tech/coreutils/wallet"
 	"go.sia.tech/hostd/v2/build"
 	"go.sia.tech/hostd/v2/config"
+	"go.sia.tech/hostd/v2/internal/filelock"
 	"go.sia.tech/hostd/v2/persist/sqlite"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -284,6 +285,20 @@ func checkFatalError(context string, err error) {
 	os.Exit(1)
 }
 
+// lockDataDir exclusively locks the data directory. If the filesystem does not
+// support locking, a warning is printed and the directory is left unlocked. The
+// returned function releases the lock.
+func lockDataDir(dir string) (func(), error) {
+	f, err := filelock.LockDir(dir)
+	if errors.Is(err, errors.ErrUnsupported) {
+		fmt.Fprintf(os.Stderr, "WARNING: unable to lock data directory, multiple instances must not use it at the same time: %s\n", err)
+		return func() {}, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to lock data directory: %w", err)
+	}
+	return func() { f.Close() }, nil
+}
+
 func runBackupCommand(srcPath, destPath string) error {
 	if err := sqlite.Backup(context.Background(), srcPath, destPath); err != nil {
 		return fmt.Errorf("failed to backup database: %w", err)
@@ -296,6 +311,12 @@ func runIntegrityCommand(ctx context.Context, srcPath string, log *zap.Logger) e
 }
 
 func runRecalcCommand(srcPath string, log *zap.Logger) error {
+	unlock, err := lockDataDir(filepath.Dir(srcPath))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	db, err := sqlite.OpenDatabase(srcPath, log)
 	if err != nil {
 		log.Fatal("failed to open database", zap.Error(err))
@@ -349,6 +370,12 @@ func pruneConsensusDB(dir string, network *consensus.Network, genesisBlock types
 	if pruneTarget == 0 {
 		return errors.New("consensus.pruneTarget must be set")
 	}
+
+	unlock, err := lockDataDir(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	store, err := openSQLite3Database(dir, log.Named("sqlite3"))
 	if err != nil {
@@ -588,6 +615,11 @@ func main() {
 				checkFatalError("failed to create data directory", err)
 			}
 		}
+
+		// prevent multiple instances from using the same data directory
+		unlock, err := lockDataDir(cfg.Directory)
+		checkFatalError("failed to start", err)
+		defer unlock()
 
 		// configure the logger
 		if !cfg.Log.StdOut.Enabled && !cfg.Log.File.Enabled {

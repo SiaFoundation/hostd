@@ -8,6 +8,7 @@ import (
 
 	proto4 "go.sia.tech/core/rhp/v4"
 	"go.sia.tech/core/types"
+	"go.sia.tech/hostd/v2/internal/filelock"
 )
 
 type (
@@ -22,6 +23,9 @@ type (
 		Sync() error
 		Truncate(int64) error
 		Close() error
+		// Remove deletes the file and closes it. A file opened by another
+		// instance is never deleted.
+		Remove() error
 	}
 
 	// A volume stores and retrieves sector data from a local file
@@ -124,10 +128,10 @@ func (v *volume) alertID(context string) types.Hash256 {
 }
 
 // OpenVolume opens the volume at localPath
-func (v *volume) OpenVolume(localPath string, reload bool) error {
+func (v *volume) OpenVolume(localPath string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.data != nil && !reload {
+	if v.data != nil {
 		return nil
 	}
 	d, err := openVolumeData(localPath, os.O_RDWR, 0700)
@@ -248,22 +252,53 @@ func (v *volume) Stats() VolumeStats {
 	return v.stats
 }
 
-// Close closes the volume
+// Close syncs and closes the volume. The volume is closed even if the sync
+// fails so that its lock is always released.
 func (v *volume) Close() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
 	if v.data == nil {
 		return nil
-	} else if err := v.data.Sync(); err != nil {
-		return fmt.Errorf("failed to sync volume: %w", err)
-	} else if err := v.data.Close(); err != nil {
-		return fmt.Errorf("failed to close volume: %w", err)
+	}
+	var errs []error
+	if err := v.data.Sync(); err != nil {
+		errs = append(errs, fmt.Errorf("failed to sync volume: %w", err))
+	}
+	if err := v.data.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("failed to close volume: %w", err))
 	}
 	v.data = nil
 
 	v.statsMu.Lock()
 	defer v.statsMu.Unlock()
 	v.stats.Status = VolumeStatusUnavailable
+	return errors.Join(errs...)
+}
+
+// Remove closes the volume and deletes its file. It is a no-op if the volume is
+// not open.
+func (v *volume) Remove() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if v.data == nil {
+		return nil
+	}
+	err := v.data.Remove()
+	v.data = nil
+
+	v.statsMu.Lock()
+	defer v.statsMu.Unlock()
+	v.stats.Status = VolumeStatusUnavailable
+	return err
+}
+
+// lockVolumeFile exclusively locks a volume file. It is a no-op if the
+// filesystem does not support locking.
+func lockVolumeFile(f *os.File) error {
+	if err := filelock.Lock(f); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		return fmt.Errorf("failed to lock volume file: %w", err)
+	}
 	return nil
 }
