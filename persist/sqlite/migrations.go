@@ -13,6 +13,19 @@ import (
 	"go.uber.org/zap"
 )
 
+// migrateVersion59 replaces the empty sector index with one keyed by volume,
+// removes the redundant volume sector indices and adds the volume
+// distribution setting.
+func migrateVersion59(tx *txn, _ *zap.Logger) error {
+	_, err := tx.Exec(`DROP INDEX volume_sectors_sector_writes_volume_id_sector_id_volume_index_compound;
+DROP INDEX volume_sectors_volume_id;
+DROP INDEX volume_sectors_volume_index;
+DROP INDEX volume_sectors_sector_id;
+CREATE INDEX volume_sectors_free ON volume_sectors(volume_id, sector_writes, volume_index) WHERE sector_id IS NULL;
+ALTER TABLE host_settings ADD COLUMN volume_distribution TEXT NOT NULL DEFAULT 'distribute';`)
+	return err
+}
+
 // migrateVersion58 restores the locations missing below the highest index of
 // each volume and repairs volume sizes that drifted from them.
 func migrateVersion58(tx *txn, log *zap.Logger) error {
@@ -1658,4 +1671,5 @@ var migrations = []func(tx *txn, log *zap.Logger) error{
 	migrateVersion56,
 	migrateVersion57,
 	migrateVersion58,
+	migrateVersion59,
 }

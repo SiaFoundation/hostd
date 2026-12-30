@@ -1392,6 +1392,10 @@ components:
         ddns:
           $ref: "#/components/schemas/DNSSettings"
           description: Dynamic DNS configuration.
+        volumeDistribution:
+          type: string
+          enum: ["distribute", "fill"]
+          description: How new sectors are distributed between storage volumes. "distribute" distributes sectors between writable volumes in proportion to their free space. "fill" fills one volume before moving to the next, in the order the volumes were added.
         sectorCacheSize:
           type: integer
           format: int64
