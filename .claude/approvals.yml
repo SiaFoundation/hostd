@@ -1,0 +1,29 @@
+version: 1
+mode: enforce
+rules:
+  - purpose: "Claude alone can approve a low-complexity change. A standard change takes one reviewer. A sensitive change takes one reviewer and Claude, or two reviewers."
+    paths: ["**"]
+    verdict: { claude: comments, seats: [{ count: 2, from: [humans, "!pr/authors"] }] }
+    override:
+      - if: "claude/code_review = pass AND repo/change_risk = low"
+        verdict: { claude: approves, seats: 0 }
+      - if: "repo/change_risk <= standard"
+        verdict: { claude: comments, seats: [{ count: 1, from: [humans, "!pr/authors"] }] }
+      - if: "claude/code_review = pass"
+        verdict: { claude: approves, seats: [{ count: 1, from: [humans, "!pr/authors"] }] }
+  - purpose: "The wallet, database migrations, CI and the review rules always take one reviewer and Claude, or two reviewers."
+    paths:
+      - "**/wallet*.go"
+      - "persist/sqlite/init.sql"
+      - "persist/sqlite/migrations.go"
+      - ".github/workflows/**"
+      - ".github/actions/**"
+      - "**/.claude/**"
+      - "**/REVIEW.md"
+      - "**/.gitattributes"
+      - "**/.gitmodules"
+    nested: inherit
+    verdict: { claude: comments, seats: [{ count: 2, from: [humans, "!pr/authors"] }] }
+    override:
+      - if: "claude/code_review = pass"
+        verdict: { claude: approves, seats: [{ count: 1, from: [humans, "!pr/authors"] }] }
