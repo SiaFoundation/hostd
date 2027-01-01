@@ -13,6 +13,6 @@ env:
 
 jobs:
   test:
-    uses: SiaFoundation/workflows/.github/workflows/go-test.yml@de14f7194d2d7c49c0f95e1efa4e28aeac383d6d # master
+    uses: SiaFoundation/workflows/.github/workflows/go-test.yml@8e85a48f18c944fe758ac8a698b89575310ce63b # master
     with:
       go-version: "1.27"
