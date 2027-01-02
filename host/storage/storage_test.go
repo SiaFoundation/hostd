@@ -15,6 +15,7 @@ import (
 	"go.sia.tech/core/types"
 	"go.sia.tech/hostd/v2/alerts"
 	"go.sia.tech/hostd/v2/host/storage"
+	"go.sia.tech/hostd/v2/internal/filelock"
 	"go.sia.tech/hostd/v2/internal/testutil"
 	"go.sia.tech/hostd/v2/persist/sqlite"
 	"go.uber.org/zap/zaptest"
@@ -1579,6 +1580,320 @@ func TestReadSectorCorrupt(t *testing.T) {
 
 	t.Run("cache disabled", func(t *testing.T) { run(t, false) })
 	t.Run("cache enabled", func(t *testing.T) { run(t, true) })
+}
+
+func TestVolumeLocked(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	volumePath := filepath.Join(t.TempDir(), "hostdata.dat")
+
+	db1, err := sqlite.OpenDatabase(filepath.Join(t.TempDir(), "hostd.db"), log.Named("sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db1.Close()
+
+	vm1, err := storage.NewVolumeManager(db1, storage.WithLogger(log.Named("volumes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm1.Close()
+
+	// create a second database referencing the same volume path before the
+	// file exists so the volume is unavailable
+	db2, err := sqlite.OpenDatabase(filepath.Join(t.TempDir(), "hostd.db"), log.Named("sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	volumeID, err := db2.AddVolume(volumePath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vm2, err := storage.NewVolumeManager(db2, storage.WithLogger(log.Named("volumes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm2.Close()
+
+	result := make(chan error, 1)
+	if _, err := vm1.AddVolume(context.Background(), volumePath, 10, result); err != nil {
+		t.Fatal(err)
+	} else if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+
+	// removing the volume must not delete the other instance's file
+	if err := vm2.RemoveVolume(context.Background(), volumeID, true, nil); !errors.Is(err, filelock.ErrLocked) {
+		t.Fatalf("expected ErrLocked, got %v", err)
+	} else if _, err := os.Stat(volumePath); err != nil {
+		t.Fatal(err)
+	} else if err := vm2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := storage.NewVolumeManager(db2, storage.WithLogger(log.Named("volumes"))); !errors.Is(err, filelock.ErrLocked) {
+		t.Fatalf("expected ErrLocked, got %v", err)
+	}
+
+	if err := vm1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	vm2, err = storage.NewVolumeManager(db2, storage.WithLogger(log.Named("volumes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm2.Close()
+
+	if vol, err := vm2.Volume(volumeID); err != nil {
+		t.Fatal(err)
+	} else if !vol.Available {
+		t.Fatal("expected volume to be available")
+	}
+}
+
+func TestNewVolumeManagerReleasesLocks(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	dir := t.TempDir()
+	paths := []string{filepath.Join(dir, "a.dat"), filepath.Join(dir, "b.dat")}
+
+	db, err := sqlite.OpenDatabase(filepath.Join(dir, "hostd.db"), log.Named("sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	files := make([]*os.File, len(paths))
+	for i, path := range paths {
+		if _, err := db.AddVolume(path, false); err != nil {
+			t.Fatal(err)
+		}
+		files[i], err = os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { files[i].Close() })
+	}
+
+	// lock each volume in turn so the test does not depend on the load order
+	for i := range files {
+		if err := filelock.Lock(files[i]); err != nil {
+			t.Fatal(err)
+		} else if _, err := storage.NewVolumeManager(db, storage.WithLogger(log.Named("volumes"))); !errors.Is(err, filelock.ErrLocked) {
+			t.Fatalf("expected ErrLocked, got %v", err)
+		}
+
+		// the other volume must not be left locked
+		other, err := os.OpenFile(paths[1-i], os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { other.Close() })
+		if err := filelock.Lock(other); err != nil {
+			t.Fatal(err)
+		} else if err := other.Close(); err != nil {
+			t.Fatal(err)
+		} else if err := files[i].Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRemoveVolumeOpenError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions are not enforced for root")
+	}
+
+	log := zaptest.NewLogger(t)
+	dir := t.TempDir()
+	volumePath := filepath.Join(dir, "hostdata.dat")
+
+	db, err := sqlite.OpenDatabase(filepath.Join(dir, "hostd.db"), log.Named("sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	volumeID, err := db.AddVolume(volumePath, false)
+	if err != nil {
+		t.Fatal(err)
+	} else if err := os.WriteFile(volumePath, nil, 0400); err != nil {
+		t.Fatal(err)
+	}
+
+	vm, err := storage.NewVolumeManager(db, storage.WithLogger(log.Named("volumes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm.Close()
+
+	if err := vm.RemoveVolume(context.Background(), volumeID, false, nil); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected ErrPermission, got %v", err)
+	} else if _, err := vm.Volume(volumeID); err != nil {
+		t.Fatal(err)
+	}
+
+	// forcing removes the volume, but must not delete a file that could not be
+	// locked
+	result := make(chan error, 1)
+	if err := vm.RemoveVolume(context.Background(), volumeID, true, result); err != nil {
+		t.Fatal(err)
+	} else if err := <-result; !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected ErrPermission, got %v", err)
+	} else if _, err := vm.Volume(volumeID); !errors.Is(err, storage.ErrVolumeNotFound) {
+		t.Fatalf("expected ErrVolumeNotFound, got %v", err)
+	} else if _, err := os.Stat(volumePath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoveMissingVolume(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	dir := t.TempDir()
+	volumePath := filepath.Join(dir, "hostdata.dat")
+
+	db, err := sqlite.OpenDatabase(filepath.Join(dir, "hostd.db"), log.Named("sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	volumeID, err := db.AddVolume(volumePath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vm, err := storage.NewVolumeManager(db, storage.WithLogger(log.Named("volumes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm.Close()
+
+	// adding a volume with the same path fails and must not leave the file
+	// behind
+	if _, err := vm.AddVolume(context.Background(), volumePath, 10, nil); err == nil {
+		t.Fatal("expected error adding duplicate volume")
+	} else if _, err := os.Stat(volumePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+
+	result := make(chan error, 1)
+	if err := vm.RemoveVolume(context.Background(), volumeID, false, result); err != nil {
+		t.Fatal(err)
+	} else if err := <-result; err != nil {
+		t.Fatal(err)
+	} else if _, err := vm.Volume(volumeID); !errors.Is(err, storage.ErrVolumeNotFound) {
+		t.Fatalf("expected ErrVolumeNotFound, got %v", err)
+	}
+}
+
+func TestFailedRemovalReleasesLock(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	dir := t.TempDir()
+	volumePath := filepath.Join(dir, "hostdata.dat")
+
+	db, err := sqlite.OpenDatabase(filepath.Join(dir, "hostd.db"), log.Named("sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	vm, err := storage.NewVolumeManager(db, storage.WithLogger(log.Named("volumes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm.Close()
+
+	result := make(chan error, 1)
+	volume, err := vm.AddVolume(context.Background(), volumePath, 10, result)
+	if err != nil {
+		t.Fatal(err)
+	} else if err := <-result; err != nil {
+		t.Fatal(err)
+	} else if _, err := storeRandomSector(vm, 1); err != nil {
+		t.Fatal(err)
+	} else if err := vm.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// reload the volume while its file is missing
+	if err := os.Rename(volumePath, volumePath+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	vm, err = storage.NewVolumeManager(db, storage.WithLogger(log.Named("volumes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm.Close()
+	if err := os.Rename(volumePath+".bak", volumePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// there is no other volume to migrate the sector to
+	if err := vm.RemoveVolume(context.Background(), volume.ID, false, result); err != nil {
+		t.Fatal(err)
+	} else if err := <-result; !errors.Is(err, storage.ErrNotEnoughStorage) {
+		t.Fatalf("expected ErrNotEnoughStorage, got %v", err)
+	}
+
+	f, err := os.OpenFile(volumePath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := filelock.Lock(f); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// removeHookStore calls onRemove after a volume is removed from the store.
+type removeHookStore struct {
+	*sqlite.Store
+	onRemove func()
+}
+
+func (s *removeHookStore) RemoveVolume(id int64, force bool) error {
+	err := s.Store.RemoveVolume(id, force)
+	s.onRemove()
+	return err
+}
+
+func TestRemoveVolumeDuringShutdown(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	dir := t.TempDir()
+	volumePath := filepath.Join(dir, "hostdata.dat")
+
+	db, err := sqlite.OpenDatabase(filepath.Join(dir, "hostd.db"), log.Named("sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	store := &removeHookStore{Store: db}
+	vm, err := storage.NewVolumeManager(store, storage.WithLogger(log.Named("volumes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm.Close()
+	store.onRemove = func() { vm.Close() }
+
+	result := make(chan error, 1)
+	volume, err := vm.AddVolume(context.Background(), volumePath, 10, result)
+	if err != nil {
+		t.Fatal(err)
+	} else if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := vm.RemoveVolume(context.Background(), volume.ID, false, result); err != nil {
+		t.Fatal(err)
+	} else if err := <-result; err != nil {
+		t.Fatal(err)
+	} else if _, err := os.Stat(volumePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
 }
 
 func BenchmarkStoreSector(b *testing.B) {
